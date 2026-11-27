@@ -1,0 +1,6 @@
+# The Pyraplex 2.22 (update v262144; Kairosoft, Unity IL2CPP, the engine of Dungeon Village 2 and ONE PIECE: Grand Gourmet). This fork's profile from the
+# porter's provisional one (2026-11-27), with a 2 GB stack region and a wider alias region (game.tsv). Its text is drawn with the Switch's shared font (not
+# a font of its own as Dungeon Village 2's): port with --shared-font and a Korean font (~/d2rm/tools/fonts/NotoSansKR-Switch.ttf), else the Korean text is blank
+status	experimental
+package	org.nx2a.t0100bbd00d9d6000
+orientation	landscape
