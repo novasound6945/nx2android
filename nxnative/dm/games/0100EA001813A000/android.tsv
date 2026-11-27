@@ -1,0 +1,5 @@
+# Dungeon Village 2 1.59 (update v393216; Kairosoft, Unity IL2CPP, the same engine as ONE PIECE: Grand Gourmet). This fork's profile from the porter's provisional one (2026-11-27):
+# a 2 GB stack region (game.tsv); the provisional 256 MB aborted at the start on a Retroid Pocket 6
+status	experimental
+package	org.nx2a.t0100ea001813a000
+orientation	landscape
