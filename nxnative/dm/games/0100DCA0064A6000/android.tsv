@@ -23,3 +23,8 @@ env	DM_VK_ZC_CHUNK_MB=32
 # at a triangle's edge the light read another surface's G-buffer. As subgroups of one invocation (the same rewrite as Echoes of Wisdom's) each pixel reads its own
 # texel; the lines are gone, 30 fps as before
 env	DM_VK_SUBGROUP_LACK=0x30
+# This fork's (2026-11-27, Retroid Pocket 6, 8 GB): docked, the GPU took 29 ms a frame (about 30 fps, 27 in heavy rooms); in handheld mode the game renders at its 720p
+# and the GPU takes 9.4 ms (DM_GPU_TURBO on for that measurement), so the profile's 60 fps holds (16.7 ms frames, none dropped). Handheld is the first-launch default; the launcher's settings switch to docked
+setting	docked=0
+# This fork's (2026-11-27): the pipeline cache (80 MB here) is not rewritten every 30 s while the game plays, as for Echoes of Wisdom on the same device
+env	DM_VK_PCACHE_BG_ONLY=1
