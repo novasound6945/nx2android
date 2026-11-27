@@ -21,7 +21,7 @@ The profile sets these for you (`android.tsv`); a player changes the pause menu 
 | `DM_VK_GPL_PREP_MAX=5000` | a shader bundle of more vertex and fragment shaders than this is not prepared whole: the parts earlier runs listed are made at the start, a shader's parts when … |
 | `DM_VK_ZEROCOPY_LAZY=2` | which zero-copy pools get their buffer only when the GPU first uses them (vk_pool_of, pool_back: a slab's slot or a kept buffer as at creation; until then the … |
 | `DM_VK_ZC_CHUNK_MB=32` | the chunk size in MB that a memory pool over it is cut into (unset: 256 MB, or the largest of 128 / 64 / 32 MB that this gralloc takes when it refuses 256 MB, … |
-| `DM_VK_PCACHE_BG_ONLY=1` | save the Vulkan pipeline cache only when the app goes to the background: no timer (every 1800 presents) or burst saves while the game plays (each save holds a … |
+| `DM_VK_PCACHE_BG_ONLY=1` | save the Vulkan pipeline cache when the app goes to the background, and while the game plays only every 5 minutes with memory to spare (memory pressure 0): no … |
 | `DM_VK_PCACHE_MAX_MB=128` | MB over which a saved Vulkan pipeline cache is not loaded and a fresh one is started (a cache only grows; Echoes of Wisdom's was 217 MB in memory and on disk); … |
 
 Read the profile's porting log in the comment header of [`android.tsv`](android.tsv). Back to the [games list](../../../../README.md#games).

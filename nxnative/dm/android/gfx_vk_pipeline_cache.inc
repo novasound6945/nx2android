@@ -43,15 +43,29 @@ static _Atomic int64_t g_pcache_kick_ns;        // and when (CLOCK_MONOTONIC; 0:
 static int64_t pcache_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return (int64_t)t.tv_sec*1000000000ll+t.tv_nsec; }
 void vk_pipeline_cache_save(void);
 static void *pcache_save_main(void *unused) { (void)unused; vk_pipeline_cache_save(); return NULL; }
-// DM_VK_PCACHE_BG_ONLY=1: no saves while the game plays (neither gfx_vk_present.c's timer nor the burst saves below), only when graphics are suspended
-// (the app goes to the background: hle_nvn.c → mtl_drain). A save holds a copy of the whole cache in memory for as long as the write and fsync take:
-// The Legend of Zelda: Echoes of Wisdom's 217 MB cache on a Retroid Pocket 6's SD card took about 12 s, every 30 s while new pipelines came (+200 MB footprint),
-// and lmkd killed the game ("device is not responding") inside that window on the 8 GB device. Pipelines made since the last time in the background are lost
-// if the game is killed while it plays; they are made again at draws.
+// DM_VK_PCACHE_BG_ONLY=1: no burst saves and no timer save every 30 s; saved when graphics are suspended (the app goes to the background: hle_nvn.c →
+// mtl_drain) and, while the game plays, only now and then with memory to spare (vk_pcache_play_save_due). A save holds a copy of the whole cache in memory for
+// as long as the write and fsync take: The Legend of Zelda: Echoes of Wisdom's 217 MB cache on a Retroid Pocket 6's SD card took about 12 s, every 30 s while
+// new pipelines came (+200 MB footprint), and lmkd killed the game ("device is not responding") inside that window on the 8 GB device. Pipelines made since the
+// last save are lost if the game is killed while it plays; they are made again at draws.
 int vk_pcache_play_saves(void) {
     static int v=-1;
     if (v<0) { const char *e=getenv("DM_VK_PCACHE_BG_ONLY"); v=!(e && *e && *e!='0'); }
     return v;
+}
+// gfx_vk_present.c's timer asks this. With DM_VK_PCACHE_BG_ONLY a save still runs while the game plays when the backend has memory to spare (gfx_vk_core.c
+// g_mem_pressure 0: MemAvailable over DM_MEM_FLOOR_MB and no memory stall) and g_pcache_play_gap_ns (5 min) have passed since the cache was loaded or a save
+// began. An app closed from the recent-apps list is force-stopped before graphics are suspended (the Retroid Pocket 6: 1.5 s after it went to the background,
+// after 21 minutes of Echoes of Wisdom), so a cache saved only in the background was never saved for a player who closes it that way.
+static int64_t g_pcache_play_gap_ns=300000000000ll;   // (a variable: the unit test shortens it)
+static _Atomic int64_t g_pcache_load_ns;               // when pcache_load ended (CLOCK_MONOTONIC)
+extern _Atomic int g_mem_pressure;                     // gfx_vk_core.c
+int vk_pcache_play_save_due(void) {
+    if (vk_pcache_play_saves()) return 1;
+    if (atomic_load(&g_mem_pressure)) return 0;
+    int64_t last=atomic_load_explicit(&g_pcache_kick_ns,memory_order_relaxed),loaded=atomic_load_explicit(&g_pcache_load_ns,memory_order_relaxed);
+    if (loaded>last) last=loaded;
+    return pcache_now()-last>=g_pcache_play_gap_ns;
 }
 static void pcache_burst(uint64_t generation) {
     if (!vk_pcache_play_saves()) return;
@@ -157,7 +171,9 @@ static size_t pcache_load(void) {
         atomic_store_explicit(&g_pcache_size,bytes,memory_order_relaxed);
     }
     if (bytes) VKLOG("vk: loaded %zu pipeline-cache bytes for this device, driver and shader chain",bytes);
-    if (!vk_pcache_play_saves()) VKLOG("vk: pipeline cache saved only when the app goes to the background (DM_VK_PCACHE_BG_ONLY)");
+    if (!vk_pcache_play_saves()) VKLOG("vk: pipeline cache saved when the app goes to the background, and while the game plays at most every %lld s with memory to spare (DM_VK_PCACHE_BG_ONLY)",
+                                       (long long)(g_pcache_play_gap_ns/1000000000ll));
+    atomic_store_explicit(&g_pcache_load_ns,pcache_now(),memory_order_relaxed);
     free(data);return bytes;
 }
 void vk_pipeline_cache_changed(void) { pcache_burst(atomic_fetch_add_explicit(&g_pcache_generation,1,memory_order_relaxed)+1); }

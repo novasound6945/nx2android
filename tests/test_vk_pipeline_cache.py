@@ -58,12 +58,13 @@ static int cap_logs;
 #define LOG(format, ...) do { assert(strstr(format,"[RED] [vk] could not create an empty pipeline cache")); reds++; } while (0)
 #define VKCHK(x) assert((x)==VK_SUCCESS)
 #include "gfx_vk_pipeline_cache.inc"
+_Atomic int g_mem_pressure;   // (gfx_vk_core.c's)
 static void disk(const void *data,size_t n) { FILE *f=fopen(g_pcache_path,"wb"); assert(f); assert(fwrite(data,1,n,f)==n); assert(!fclose(f)); }
 static void *save_thread(void *unused) { (void)unused; vk_pipeline_cache_save(); return NULL; }
 int main(int argc,char **argv) {
     assert(argc==3); int mode=atoi(argv[2]); setenv("DM_ROOT",argv[1],1);
     if (mode==6) setenv("DM_VK_PCACHE_MAX_MB","1",1);   // (the env helpers read once: before the first load)
-    if (mode==7) setenv("DM_VK_PCACHE_BG_ONLY","1",1);
+    if (mode==7 || mode==8) setenv("DM_VK_PCACHE_BG_ONLY","1",1);
     V.props.vendorID=123; V.props.deviceID=456; V.props.driverVersion=7; V.props.apiVersion=VK_API_VERSION_1_1;
     memset(V.props.pipelineCacheUUID,9,VK_UUID_SIZE);
     uint32_t h[4]={32,VK_PIPELINE_CACHE_HEADER_VERSION_ONE,123,456};
@@ -147,6 +148,15 @@ int main(int argc,char **argv) {
         vk_pipeline_cache_save(); assert(renames==prior+1);   // (the save at the background still writes)
         return 0;
     }
+    if (mode==8) {
+        // DM_VK_PCACHE_BG_ONLY: the timer saves while the game plays only after the gap since the load or the last save, and only with memory to spare
+        assert(!vk_pcache_play_save_due());   // (just loaded: the 5 min have not passed)
+        g_pcache_play_gap_ns=0; assert(vk_pcache_play_save_due());
+        g_mem_pressure=1; assert(!vk_pcache_play_save_due()); g_mem_pressure=0;
+        g_pcache_play_gap_ns=60000000000ll; payload[63]=48; vk_pipeline_cache_changed(); vk_pipeline_cache_save();
+        assert(!vk_pcache_play_save_due());   // (a save just began)
+        return 0;
+    }
     if (mode==4) {
         reject_empty=1; setenv("DM_VK_NOPCACHE","1",1); reds=0;
         pcache_load(); assert(!V.pcache && reds==1); unsetenv("DM_VK_NOPCACHE");
@@ -197,6 +207,7 @@ int main(int argc,char **argv) {
     def test_burst_of_new_pipelines_saves(self): self.check_case(5)
     def test_saved_cache_over_the_cap_is_not_loaded(self): self.check_case(6)
     def test_background_only_burst_does_not_save(self): self.check_case(7)
+    def test_background_only_play_save_waits_for_gap_and_spare_memory(self): self.check_case(8)
 
 
 if __name__ == '__main__': unittest.main()
