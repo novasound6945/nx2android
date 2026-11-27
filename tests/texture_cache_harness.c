@@ -21,14 +21,13 @@ typedef struct vkimg {
     struct vkimg *bc_draw; // No compressed-format stand-in in this family fixture.
     unsigned family_formats,family_closed;
     int format,content;
+    uint64_t key[8],rt_last,wseq; struct vkimg *ovl[8]; int novl;   // its storage key, last present drawn in + 1, last drawing; the overlap links (alias_link, as in production)
 } vkimg_t;
 static unsigned written,uploads,created,dropped;
 static unsigned char retired[4096];
 static uint64_t g_tex_frame;
 static const vkfmt_t *vk_fmt(int format) {static vkfmt_t f;f=(vkfmt_t){.vk=format};return &f;}
 static vkimg_t *img_new(const tex_t *t,const vkfmt_t *f) {(void)t;vkimg_t *im=calloc(1,sizeof *im);assert(im);im->format=f->vk;im->img=(void*)(uintptr_t)++created;assert(created<sizeof retired);return im;}
-static void alias_link(vkimg_t *im) {(void)im;}
-static void alias_unlink(vkimg_t *im) {(void)im;}
 static void vk_lrz_forget(vkimg_t *im) {(void)im;}
 static void vk_tex_view_drop_all(vkimg_t *im) {(void)im;}
 static void nvn_dirty_release(const void *mem,size_t len) {(void)mem;(void)len;}
@@ -56,6 +55,7 @@ static int nvn_sparse_since(const void *pool,uint64_t addr,size_t size,uint64_t 
 static int nvn_dirty_since_span(const void *span,const void *mem,size_t size,uint64_t stamp) {(void)span;(void)mem;(void)size;return stamp<dirty_stamp;}
 static void nvn_dirty_protect(const void *mem,size_t size) {(void)mem;(void)size;}
 /* CACHE KEYS */
+/* ALIAS LINKS */
 /* CACHE LIFETIME */
 static void hf_apply(vkimg_t *im,const tex_t *t) {(void)im;(void)t;}   // host movie frames: none in this harness
 /* LOOKUP */
@@ -72,6 +72,11 @@ static void reset(void) {
     nvn_hm_clear(&g_by_serial,NULL);assert(!g_img_n && !g_by_key.n);written=0;g_tex_frame=0;
 }
 static int same(tex_t a,tex_t b) {reset();vkimg_t *x=vk_tex_(&a),*y=vk_tex_(&b);assert(x && y);return x==y;}
+static tex_t sized(int format,unsigned serial,unsigned w,unsigned h,int64_t off) {tex_t t=base_tex(format,serial);t.d.width=w;t.d.height=h;t.off=off;return t;}
+static vkimg_t *drawn(const tex_t *t) {vkimg_t *im=vk_tex_(t);assert(im);im->rt_last=g_tex_frame+1;im->wseq=++g_wseq;return im;}   // looked up, then drawn into (vk_tex_view_as, the pass's end)
+static unsigned img_id(const vkimg_t *im) {return (unsigned)(uintptr_t)im->img;}   // (retired[] by it once the image is freed)
+static akey size_key(unsigned w,unsigned h,unsigned levels) {akey k;memset(&k,0,sizeof k);k.pool=1;k.off=64;
+    k.d=(nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D,.format=NVN_FORMAT_RGBA16F,.width=w,.height=h,.depth=1,.levels=levels};return k;}
 int main(void) {
     const int families[2][4]={{NVN_FORMAT_RGBA8,NVN_FORMAT_RGBA8_SRGB,NVN_FORMAT_RGBX8,NVN_FORMAT_RGBX8_SRGB},
                              {NVN_FORMAT_BGRA8,NVN_FORMAT_BGRA8_SRGB,NVN_FORMAT_BGRX8,NVN_FORMAT_BGRX8_SRGB}};
@@ -118,7 +123,7 @@ int main(void) {
     tex_t x=base_tex(NVN_FORMAT_RGBX8,5);vkimg_t *other=vk_tex_(&x);assert(other!=image);
     x.has_layout=1;assert(vk_tex_(&x)==other && g_img_n==2 && g_by_key.n==2);
     // Every image has one owner: eviction and pool deletion each retire it once.
-    unsigned before=dropped;g_tex_frame=61;evict_overlaps((uint64_t)(uintptr_t)&pool,0,sizeof storage);
+    unsigned before=dropped;g_tex_frame=61;akey all;memset(&all,0,sizeof all);all.pool=(uint64_t)(uintptr_t)&pool;evict_overlaps(&all,sizeof storage);
     assert(g_img_n==0 && g_by_key.n==0 && dropped==before+2);
     image=vk_tex_(&pa);assert(vk_tex_(&a)==image);assert(vk_tex_(&b)!=image);
     before=dropped;vk_tex_drop_pool(&pool);assert(g_img_n==0 && g_by_key.n==0 && dropped==before+2);
@@ -147,6 +152,53 @@ int main(void) {
     a.d.samples=b.d.samples=4;assert(!same(a,b));a.d.samples=b.d.samples=0;
     a.d.target=b.d.target=NVN_TEXTURE_TARGET_3D;assert(!same(a,b));
     a.d.target=b.d.target=NVN_TEXTURE_TARGET_CUBEMAP;assert(!same(a,b));
+    // What a size variant is: the same storage and description but for the width or height, and the levels that follow from them.
+    {akey x=size_key(1920,1080,11),y=size_key(1844,1038,11);assert(rt_size_variant(&x,&y) && rt_size_variant(&y,&x));   // whole chains
+     y.d.levels=1;assert(!rt_size_variant(&x,&y));x.d.levels=1;assert(rt_size_variant(&x,&y));                            // one level each
+     x.d.levels=9;y=size_key(1000,500,8);assert(rt_size_variant(&x,&y));y.d.levels=9;assert(rt_size_variant(&x,&y));     // two short of the chain (11, 10), a fixed count
+     y.d.levels=7;assert(!rt_size_variant(&x,&y));
+     x=size_key(1920,1080,1);y=size_key(1920,1080,1);assert(!rt_size_variant(&x,&y));y.d.height=1088;y.d.stride=7680;assert(rt_size_variant(&x,&y));   // the same size; the stride is not compared
+     akey z=y;z.pool=2;assert(!rt_size_variant(&x,&z));z=y;z.off=0;assert(!rt_size_variant(&x,&z));z=y;z.family=1;assert(!rt_size_variant(&x,&z));
+     z=y;z.d.format=NVN_FORMAT_R32F;assert(!rt_size_variant(&x,&z));z=y;z.d.flags=NVN_TEXTURE_FLAGS_IMAGE;assert(!rt_size_variant(&x,&z));
+     z=y;z.d.samples=4;assert(!rt_size_variant(&x,&z));z=y;z.d.samples=1;assert(rt_size_variant(&x,&z));z=y;z.d.depth=2;assert(!rt_size_variant(&x,&z));
+     z=y;z.d.pkg_block_h=3;assert(!rt_size_variant(&x,&z));z=y;z.d.target=NVN_TEXTURE_TARGET_2D_ARRAY;assert(!rt_size_variant(&x,&z));
+     x.d.target=y.d.target=NVN_TEXTURE_TARGET_1D_ARRAY;assert(!rt_size_variant(&x,&y));}                                      // a 1D array's height is its layers
+    // Render targets at several sizes over one storage (Luigi's Mansion 3's dynamic resolution). A size not looked up for DM_VK_RT_VARIANT_KEEP (2) presents goes at the
+    // first lookup in a present of another size drawn there, and at a creation over the memory; not the size drawn last, nor one used in this present or the last
+    reset();g_rtv_keep=2;uint64_t rtv=g_img_evicted_rtv,ev=g_img_evicted;
+    tex_t s1=sized(NVN_FORMAT_RGBA16F,1,1920,1080,0),s2=sized(NVN_FORMAT_RGBA16F,2,1844,1038,0),s3=sized(NVN_FORMAT_RGBA16F,3,1914,1077,0);
+    vkimg_t *v1=drawn(&s1);unsigned i1=img_id(v1);
+    g_tex_frame=1;vkimg_t *v2=drawn(&s2);unsigned i2=img_id(v2);assert(!retired[i1] && g_img_n==2);    // made over it: s1 was used in the last present
+    g_tex_frame=2;assert(vk_tex_(&s2)==v2 && retired[i1] && g_img_n==1);                                 // s2's first lookup: s1 is two presents old and drawn before s2
+    assert(g_img_evicted_rtv==rtv+1 && g_img_evicted==ev+1);drawn(&s2);
+    g_tex_frame=3;v1=drawn(&s1);i1=img_id(v1);assert(v1 && !retired[i2] && g_img_n==2);                 // the size comes back: made again
+    g_tex_frame=4;assert(vk_tex_(&s1)==v1 && retired[i2] && g_img_n==1);
+    g_tex_frame=5;assert(drawn(&s1)==v1);vkimg_t *v3=drawn(&s3);unsigned i3=img_id(v3);                 // two sizes in one present, s3 drawn last
+    g_tex_frame=8;assert(vk_tex_(&s1)==v1 && !retired[i3] && g_img_n==2);                                // three presents old, but its drawing is the newest there
+    drawn(&s1);g_tex_frame=9;assert(vk_tex_(&s1)==v1 && retired[i3] && g_img_n==1);
+    v2=drawn(&s2);i2=img_id(v2);
+    for(g_tex_frame=10;g_tex_frame<14;g_tex_frame++)assert(drawn(&s1)==v1 && drawn(&s2)==v2);           // both sizes in every present
+    for(;g_tex_frame<20;g_tex_frame++)assert(drawn(g_tex_frame%2?&s2:&s1)==(g_tex_frame%2?v2:v1));      // and in alternate presents
+    assert(!retired[i2] && g_img_n==2 && g_img_evicted_rtv==rtv+3);
+    // Not size variants of s1, drawn once and stale: another format, another offset; and a size never drawn into: they wait for EVICT_KEEP
+    tex_t fmt=sized(NVN_FORMAT_R32F,4,1920,1080,0),moved=sized(NVN_FORMAT_RGBA16F,5,1600,900,256),plain_size=sized(NVN_FORMAT_RGBA16F,6,1280,720,0);
+    assert(drawn(&s1)==v1);   // (present 20: s1 used in it, s2 in the last, so the never-drawn size made over them takes neither)
+    unsigned keep_ids[3]={img_id(drawn(&fmt)),img_id(drawn(&moved)),img_id(vk_tex_(&plain_size))};assert(g_img_n==5);
+    for(g_tex_frame=21;g_tex_frame<30;g_tex_frame++)assert(drawn(&s1)==v1);
+    assert(retired[i2] && g_img_n==4);for(int q=0;q<3;q++)assert(!retired[keep_ids[q]]);
+    // At a creation: the stale sizes go but the one drawn last, which goes at the next lookup of the size drawn after it
+    reset();rtv=g_img_evicted_rtv;
+    v1=drawn(&s1);i1=img_id(v1);g_tex_frame=1;v2=drawn(&s2);i2=img_id(v2);
+    g_tex_frame=5;v3=drawn(&s3);assert(retired[i1] && !retired[i2] && g_img_n==2 && g_img_evicted_rtv==rtv+1);
+    g_tex_frame=6;assert(vk_tex_(&s3)==v3 && retired[i2] && g_img_n==1 && g_img_evicted_rtv==rtv+2);
+    // A mutable-format family (RGBA8: the key's family bit and backing format) is keyed the same way
+    reset();tex_t f1=sized(NVN_FORMAT_RGBA8,1,1920,1080,0),f2=sized(NVN_FORMAT_RGBA8_SRGB,2,1844,1038,0);
+    v1=drawn(&f1);i1=img_id(v1);g_tex_frame=1;v2=drawn(&f2);g_tex_frame=2;assert(vk_tex_(&f2)==v2 && retired[i1] && g_img_n==1);
+    // DM_VK_RT_VARIANT_KEEP=0: EVICT_KEEP alone
+    reset();g_rtv_keep=0;rtv=g_img_evicted_rtv;
+    v1=drawn(&s1);g_tex_frame=1;v2=drawn(&s2);g_tex_frame=5;assert(vk_tex_(&s2)==v2);g_tex_frame=6;drawn(&s3);assert(g_img_n==3);
+    g_tex_frame=70;tex_t s4=sized(NVN_FORMAT_RGBA16F,7,1880,1058,0);drawn(&s4);assert(g_img_n==1 && g_img_evicted_rtv==rtv);
+    g_rtv_keep=-1;
     reset();free(g_by_key.keys);free(g_by_key.vals);free(g_by_serial.keys);free(g_by_serial.vals);
-    assert(created==dropped);puts("family pairs, metadata peers, upload visibility, closure and unique retirement passed");
+    assert(created==dropped);puts("family pairs, metadata peers, upload visibility, closure, size variants and unique retirement passed");
 }

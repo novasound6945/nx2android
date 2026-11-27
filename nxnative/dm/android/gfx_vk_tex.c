@@ -162,6 +162,7 @@ static NVNformat texture_backing_format(NVNformat format) {
     }
 }
 typedef struct { uint64_t pool; int64_t off; nvn_texdesc d; uint8_t family; } akey;
+_Static_assert(sizeof(akey) <= sizeof ((vkimg_t *)0)->key, "vkimg_t.key holds an akey");   // (an image's own key: evict_rt_variants)
 static nvn_hmap g_by_key = {.klen = sizeof(akey)};     // akey → vkimg_t*
 static nvn_hmap g_by_serial = {.klen = sizeof(uint64_t)};  // serial → vkimg_t* (images with no storage key: no pool memory)
 static pthread_mutex_t g_img_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -503,15 +504,69 @@ enum { EVICT_KEEP = 60 };
 static uint64_t g_img_n, g_img_bytes, g_img_evicted;   // live images and their bytes, images evicted so far (vk_tex_sweep's line)
 static void img_drop(vkimg_t *im) { if (im->bc_draw) { vkimg_t *d = im->bc_draw; vk_lrz_forget(d); vk_tex_view_drop_all(d); if (d->sub) vk_defer_free_image_sub(d->img, d->sub); else vk_defer_free_image(d->img, d->mem); free(d); }
     vk_lrz_forget(im); if (im->lin_mem) nvn_dirty_release(im->lin_mem, im->lin_len); if (im->packaged && !im->pkg_released && im->pkg_mem) nvn_dirty_release(im->pkg_mem, im->pkg_len); g_img_n--; g_img_bytes -= im->size > 0 ? (uint64_t)im->size : 0; alias_unlink(im); vk_tex_view_drop_all(im); if (im->full) vk_defer_free_view(im->full); if (im->sub) vk_defer_free_image_sub(im->img, im->sub); else vk_defer_free_image(im->img, im->mem); free(im); }
-static void evict_overlaps(uint64_t pool, int64_t off, int64_t size) {
-    akey ks[64]; int n = 0;
+static void img_evict(vkimg_t *o) {   // o is out of g_by_key already
+    vk_ev(VKEV_EVICT, o->pool, (uint64_t)o->off, (uint64_t)o->w | (uint64_t)o->h << 16 | (uint64_t)(o->nvn_format & 0xffff) << 32 | (uint64_t)(o->samples & 0xff) << 48);   // (vk_device_lost)
+    img_drop(o); g_img_evicted++;
+}
+// Render targets made at several sizes over one storage (dynamic resolution). Luigi's Mansion 3 makes its scene targets at the size of the moment, 1844x1038 to 1920x1080 in
+// 16:9 steps that change about once a second, every size over the same pool and offset (`[alias] stale read` names 1844x1038, 1914x1077 and 1920x1080 at +8847360). The key
+// holds the size, so each size had an image of its own, and evict_overlaps took old ones only at a creation and only when not looked up for EVICT_KEEP presents: the game goes
+// through about 80 sizes of about 10 targets in 30 s and comes back to each within a second, so once every size existed nothing was made and nothing went (824 render-target
+// images, 2.9 GB of GPU memory after 106 s on an 8 GB device, and Android killed the game; DM_VK_IMG_HIST showed them as `rt` groups with almost none idle, and the
+// memory-pressure trim takes only packaged images). On the Switch the sizes share that memory and a size drawn there overwrites the others' bytes, so a size not looked up in
+// the last presents holds what the console no longer has. Such a size variant (rt_size_variant: the same pool, offset, family, target, format, layout flags, samples, depth or
+// layers and packaged block height; another width or height, and the level count that follows from them) that has been a render target goes once it was not looked up for
+// DM_VK_RT_VARIANT_KEEP presents (default 2; 0 = EVICT_KEEP alone): at a creation over its memory (evict_overlaps, which walks the table) and at the first lookup in a present
+// of another variant that has been a render target (evict_rt_variants: that image's overlap links, at most 8, no walk; a variant not linked there, both lists being full, goes
+// at the next creation over the memory instead). The variant drawn last stays whatever its age: its bytes are what the console's memory holds until another size is drawn
+// there. One used again is made again, empty, and the game draws it before it samples it, as it must on the console, where another size was drawn over it. The window is small
+// because the sizes come back within a second (EVICT_KEEP's 60 presents kept them all); 2 keeps what was used in this present or the last one, so two sizes over one storage in
+// every frame (passes that reuse it at another size) or in alternate frames stay, and an image is never dropped in a present that looked it up
+static uint64_t g_img_evicted_rtv;   // of g_img_evicted, the size variants of a render target (vk_tex_sweep's line)
+static int g_rtv_keep = -1;          // DM_VK_RT_VARIANT_KEEP, read at the first lookup that needs it
+static int rt_variant_keep(void) { if (g_rtv_keep < 0) { const char *e = getenv("DM_VK_RT_VARIANT_KEEP"); int v = e ? atoi(e) : 2; g_rtv_keep = v > 0 ? v : 0; } return g_rtv_keep; }
+static int full_levels(const nvn_texdesc *d) {   // the levels of a whole chain at its size
+    uint32_t m = d->width > d->height ? d->width : d->height; int n = 1;
+    if (d->target == NVN_TEXTURE_TARGET_3D && d->depth > m) m = d->depth;
+    while (n < 32 && m >> n) n++;
+    return n;
+}
+// Two keys of one storage whose descriptions differ only in the size: the width or height, and the levels where both have as many as their whole chain less the same count
+// (a fixed count, a whole chain, one stopped short of it by a fixed count). The stride is not compared (a linear layout's follows the width); a 1D array's height is its layers
+static int rt_size_variant(const akey *a, const akey *b) {
+    const nvn_texdesc *x = &a->d, *y = &b->d;
+    if (a->pool != b->pool || a->off != b->off || a->family != b->family || x->target != y->target || x->target == NVN_TEXTURE_TARGET_1D_ARRAY || x->format != y->format ||
+        x->flags != y->flags || (x->samples > 1 ? x->samples : 1) != (y->samples > 1 ? y->samples : 1) || x->depth != y->depth || x->pkg_block_h != y->pkg_block_h ||
+        (x->width == y->width && x->height == y->height)) return 0;
+    int lx = x->levels ? (int)x->levels : 1, ly = y->levels ? (int)y->levels : 1;
+    return lx == ly || full_levels(x) - lx == full_levels(y) - ly;
+}
+// im: a render target found by its key, at its first lookup in this present (vk_tex_). Its size variants over the same storage that were not looked up for the window and
+// are not the one drawn last go. Gathered first: img_drop unlinks each, which moves im->ovl's entries. Called with g_img_mu held
+static void evict_rt_variants(vkimg_t *im) {
+    int keep = rt_variant_keep(); if (!keep) return;
+    akey ik, ok; memcpy(&ik, im->key, sizeof ik);
+    vkimg_t *v[8]; int nv = 0; uint64_t neww = im->wseq;
+    for (int i = 0; i < im->novl && nv < 8; i++) { vkimg_t *o = im->ovl[i]; memcpy(&ok, o->key, sizeof ok);
+        if (o->rt_last && rt_size_variant(&ik, &ok)) { v[nv++] = o; if (o->wseq > neww) neww = o->wseq; } }
+    for (int j = 0; j < nv; j++) { vkimg_t *o = v[j];
+        if (g_tex_frame - o->used < (uint64_t)keep || o->wseq >= neww || nvn_hm_get(&g_by_key, o->key) != o) continue;
+        nvn_hm_del(&g_by_key, o->key); img_evict(o); g_img_evicted_rtv++; }
+}
+// k: the new image's key (its storage is [k->off, k->off + size) of k->pool). The keys are gathered, then deleted (a delete moves the table's entries)
+static void evict_overlaps(const akey *k, int64_t size) {
+    uint64_t pool = k->pool, neww = 0; int64_t off = k->off; int keep = rt_variant_keep();
+    akey ks[64]; uint64_t kw[64]; uint8_t kv[64]; int n = 0;   // the keys to drop, their images' last drawing, and whether only the size-variant rule takes them
     for (uint32_t i = 0; i < g_by_key.cap && n < 64; i++) {
-        vkimg_t *o = g_by_key.vals[i]; if (!o || o->pool != pool || o->off >= off + size || off >= o->off + o->size || g_tex_frame - o->used < EVICT_KEEP) continue;
-        memcpy(&ks[n++], g_by_key.keys + (size_t)i * g_by_key.klen, sizeof(akey));
+        vkimg_t *o = g_by_key.vals[i]; if (!o || o->pool != pool || o->off >= off + size || off >= o->off + o->size) continue;
+        memcpy(&ks[n], g_by_key.keys + (size_t)i * g_by_key.klen, sizeof(akey));
+        uint64_t age = g_tex_frame - o->used; int var = keep && o->rt_last && rt_size_variant(k, &ks[n]);
+        if (var && o->wseq > neww) neww = o->wseq;
+        if (age < EVICT_KEEP && !(var && age >= (uint64_t)keep)) continue;
+        kv[n] = age < EVICT_KEEP; kw[n++] = o->wseq;
     }
-    for (int j = 0; j < n; j++) { vkimg_t *o = nvn_hm_get(&g_by_key, &ks[j]); if (!o) continue; nvn_hm_del(&g_by_key, &ks[j]);
-        vk_ev(VKEV_EVICT, pool, (uint64_t)o->off, (uint64_t)o->w | (uint64_t)o->h << 16 | (uint64_t)(o->nvn_format & 0xffff) << 32 | (uint64_t)(o->samples & 0xff) << 48);   // (vk_device_lost)
-        img_drop(o); g_img_evicted++; }
+    for (int j = 0; j < n; j++) { if (kv[j] && kw[j] >= neww) continue;   // the variant drawn last
+        vkimg_t *o = nvn_hm_get(&g_by_key, &ks[j]); if (!o) continue; nvn_hm_del(&g_by_key, &ks[j]); img_evict(o); g_img_evicted_rtv += kv[j]; }
 }
 static vkimg_t *vk_tex_(const tex_t *t);
 vkimg_t *vk_tex(const tex_t *t) { extern int g_prof_on; extern uint64_t g_prof_ns[8]; struct timespec a, b; if (g_prof_on) clock_gettime(CLOCK_MONOTONIC, &a);
@@ -533,12 +588,12 @@ static vkimg_t *vk_tex_(const tex_t *t) {
     pthread_mutex_lock(&g_img_mu);
     vkimg_t *im = keyed ? texture_storage_lookup(&k, t) : nvn_hm_get(&g_by_serial, &t->serial);
     if (!im) {
-        if (keyed) evict_overlaps(k.pool, t->off, (int64_t)t->L.size);
+        if (keyed) evict_overlaps(&k, (int64_t)t->L.size);
         im = img_new(t, vk_fmt(k.d.format)); if (!im) { pthread_mutex_unlock(&g_img_mu); return NULL; }
         if (k.family) im->family_formats = texture_family_bit(t->d.format);
         im->pool = k.pool; im->off = t->off; im->size = (int64_t)t->L.size; im->flags = t->d.flags; g_img_n++; g_img_bytes += t->L.size;
-        if (keyed) { alias_link(im); nvn_hm_put(&g_by_key, &k, im); } else nvn_hm_put(&g_by_serial, &t->serial, im);
-    }
+        if (keyed) { memcpy(im->key, &k, sizeof k); alias_link(im); nvn_hm_put(&g_by_key, &k, im); } else nvn_hm_put(&g_by_serial, &t->serial, im);
+    } else if (keyed && im->rt_last && im->novl && im->used != g_tex_frame) evict_rt_variants(im);   // a render target's first lookup in this present: its stale sizes go
     im->used = g_tex_frame;
     pthread_mutex_unlock(&g_img_mu);
     if (!vk_sub_open()) return __atomic_load_n(&im->looked, __ATOMIC_ACQUIRE) ? im : NULL;   // looked up outside a submission (present): nothing can be recorded, a new image has no contents yet
@@ -613,7 +668,8 @@ void vk_tex_sweep(void) {
     pthread_mutex_unlock(&g_img_mu);
     free(v);
     static uint64_t total; total += idle + lru;
-    if (g_tex_frame % 3000 == 0) VKLOG("images: %llu live, %.0f MB of textures, %llu evicted so far (a newer texture over their memory)", (unsigned long long)g_img_n, g_img_bytes / 1048576.0, (unsigned long long)g_img_evicted);
+    if (g_tex_frame % 3000 == 0) VKLOG("images: %llu live, %.0f MB of textures, %llu evicted so far (a newer texture over their memory), %llu of them size variants of a render target (DM_VK_RT_VARIANT_KEEP)",
+                                       (unsigned long long)g_img_n, g_img_bytes / 1048576.0, (unsigned long long)g_img_evicted, (unsigned long long)g_img_evicted_rtv);
     if ((idle || lru) && (g_tex_frame % 3000 == 0 || lru)) VKLOG("packaged textures: %llu not drawn for %d presents and %llu least recently drawn released their write protection (%llu pages; %llu so far); %d protected runs",
                     (unsigned long long)idle, PKG_IDLE, (unsigned long long)lru, (unsigned long long)(nvn_dirty_released() - before), (unsigned long long)total, runs);
 }
