@@ -76,6 +76,8 @@ DM_MEMSTAT	str		debug,ios	?	memstat.m
 DM_MEMSTAT_DUMP	int		debug,ios	?	memstat.m	
 DM_MEM_CAP_GB	str		debug	?	hle_nvn.c	
 DM_MEM_FLOOR_MB	int	1536	profile	start	gfx_vk_core.c	MB of MemAvailable under which the backend is under memory pressure (idle images and pipelines go, the prewarm stops); 0 = never
+DM_MEM_PSI_FULL	float	2.0	profile	start	gfx_vk_core.c	percent of the memory stall (PSI full avg10) at or over which the backend trims, as under DM_MEM_TRIM_MB (Echoes of Wisdom was ended by lmkd at 13% while MemAvailable, which counts the file cache, was over the floor); 0 = off
+DM_MEM_PSI_SOME	float	1.0	profile	start	gfx_vk_core.c	percent of the memory stall (PSI some avg10) at or over which the backend is under memory pressure, as under DM_MEM_FLOOR_MB; 0 = off
 DM_MEM_TRIM_MB	int	800	profile	start	gfx_vk_core.c	MB of MemAvailable under which the backend trims (every empty block, kept pool buffers, idle pipelines, the allocator's free pages); 0 = only on onLowMemory
 DM_MENU_BUTTON	bool	1	porter	start	front_android.c	0 = no menu button on the on-screen gamepad (porter --no-menu-button)
 DM_MENU_RATE	bool		profile	start	front_android.c datasync_android.c	the launcher's App settings' Frame rate row (settings.txt rate=: 30 / 60), for a build with a frame step page
@@ -369,6 +371,8 @@ DM_VK_PASS_SPIKE	float		debug	start	gfx_vk_core.c	a frame whose timed passes and
 DM_VK_PASS_SPLIT	int	0	profile	?	gfx_vk_exec.c	split a pass into command buffers every N draws; 0 = never. Digimon Story: Time Stranger sets 128 (with DM_VK_PASS_SPLIT_DEPTH=1)
 DM_VK_PASS_SPLIT_DEPTH	hex		profile	?	gfx_vk_exec.c	with DM_VK_PASS_SPLIT: also split a pass that has a depth attachment (it writes back a depth texel before the second part, for Adreno's LRZ); 0 or unset = such passes are not split. Digimon Story: Time Stranger sets 1: its main 3D pass has depth
 DM_VK_PASS_TIMES	bool		debug	start	gfx_vk_core.c	GPU timestamps around every pass; the per-frame line lists the costliest passes. Disturbs Adreno's binning: compare runs only
+DM_VK_PCACHE_BG_ONLY	bool		profile	start	gfx_vk_pipeline_cache.inc gfx_vk_present.c	save the Vulkan pipeline cache only when the app goes to the background: no timer (every 1800 presents) or burst saves while the game plays (each save holds a copy of the whole cache in memory until the write and fsync end; Echoes of Wisdom's 217 MB on an 8 GB device)
+DM_VK_PCACHE_MAX_MB	int		profile	start	gfx_vk_pipeline_cache.inc	MB over which a saved Vulkan pipeline cache is not loaded and a fresh one is started (a cache only grows; Echoes of Wisdom's was 217 MB in memory and on disk); unset or 0 = no cap
 DM_VK_PIPE_FRONT	bool	1	debug	start	gfx_vk_exec_pipelines.inc	0 = the pipeline look-up goes to the locked map whenever the last key differs, as before (default: the pipelines of the last few hundred keys are kept in front of it)
 DM_VK_PIPE_IDLE	int	1800	profile	start	gfx_vk_core.c	presents a graphics pipeline may go undrawn under memory pressure before a trim drops it; 0 = kept
 DM_VK_PIPE_LOG	str		debug	start	gfx_vk_exec.c	one log line per pipeline built (first 600), and the polygon-state lines (cull, front face, origin, the Vulkan values; one per combination, at most 16): shaders, topology, cull/front, depth and stencil state, colour formats, blend, attribute and binding counts. Compare the lines of a wrong material 

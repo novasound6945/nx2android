@@ -24,6 +24,15 @@ env	DM_FPS_PIN=60
 env	DM_VK_GPL_PREP_MAX=5000
 env	DM_VK_ZEROCOPY_LAZY=2
 env	DM_VK_ZC_CHUNK_MB=32
+# This fork's (2026-11-27): the Retroid Pocket 6 still lost the game three times in 2 to 15 minutes (two lmkd kills, one abort), each within 13 s
+# of a pipeline-cache save starting. The cache is 217 MB here; every 30 s while new pipelines came the host copied all of it into memory and rewrote it
+# to the SD card with an fsync (about 12 s: the footprint rose 200 MB and fell again each time), and lmkd killed the game in that window ("device is not
+# responding", 138 MB free). Saved only when the app goes to the background
+env	DM_VK_PCACHE_BG_ONLY=1
+# The cache itself was 217 MB because an earlier build prepared every shader part (16,618); it only grows, and the driver holds all of it in memory. Started
+# empty on the Retroid Pocket 6 (DM_VK_NOPCACHE once), the native heap after the load went from 506 to 341 MB, and the cache the run saved was 37 MB (the
+# 1,828 parts the runs made at draws are made again from vk_gpl_seen.bin in about 45 s in the background at the start). Over 128 MB it is started afresh
+env	DM_VK_PCACHE_MAX_MB=128
 # This fork's (2026-11-27): 9,702 of the data pack's 10,996 files are at most 1 MB (0.81 GB of 7.7 GB); one request each made a new install slow (Demons
 # Night Fever's 20,478 files took 29 minutes). They go into packs the host reads in place
 data_bundles	1048576	67108864

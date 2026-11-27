@@ -43,7 +43,18 @@ static _Atomic int64_t g_pcache_kick_ns;        // and when (CLOCK_MONOTONIC; 0:
 static int64_t pcache_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return (int64_t)t.tv_sec*1000000000ll+t.tv_nsec; }
 void vk_pipeline_cache_save(void);
 static void *pcache_save_main(void *unused) { (void)unused; vk_pipeline_cache_save(); return NULL; }
+// DM_VK_PCACHE_BG_ONLY=1: no saves while the game plays (neither gfx_vk_present.c's timer nor the burst saves below), only when graphics are suspended
+// (the app goes to the background: hle_nvn.c → mtl_drain). A save holds a copy of the whole cache in memory for as long as the write and fsync take:
+// The Legend of Zelda: Echoes of Wisdom's 217 MB cache on a Retroid Pocket 6's SD card took about 12 s, every 30 s while new pipelines came (+200 MB footprint),
+// and lmkd killed the game ("device is not responding") inside that window on the 8 GB device. Pipelines made since the last time in the background are lost
+// if the game is killed while it plays; they are made again at draws.
+int vk_pcache_play_saves(void) {
+    static int v=-1;
+    if (v<0) { const char *e=getenv("DM_VK_PCACHE_BG_ONLY"); v=!(e && *e && *e!='0'); }
+    return v;
+}
 static void pcache_burst(uint64_t generation) {
+    if (!vk_pcache_play_saves()) return;
     uint64_t base=atomic_load_explicit(&g_pcache_kick_gen,memory_order_relaxed);
     if (generation<base+PCACHE_BURST || !V.pcache || !g_pcache_path[0]) return;
     int64_t now=pcache_now(),last=atomic_load_explicit(&g_pcache_kick_ns,memory_order_relaxed);
@@ -78,6 +89,15 @@ static void pcache_path(void) {
     int n=snprintf(g_pcache_path,sizeof g_pcache_path,"%s/vk_pipeline_cache.bin",root);
     if (n<0 || (size_t)n>=sizeof g_pcache_path) g_pcache_path[0]=0;
 }
+// DM_VK_PCACHE_MAX_MB=<n>: a saved cache over n MB is not loaded, a fresh one is started (unset, empty or 0: no cap). A cache only grows: every entry imported at the start
+// is saved again, so the 217 MB cache of The Legend of Zelda: Echoes of Wisdom (built when an earlier build prepared every shader part, 16,618 of them; the runs now make
+// about 1,500-1,800 at draws) stays 217 MB in memory (the driver holds an imported cache) and on disk, and on a Retroid Pocket 6 (7.3 GB) that is part of what lmkd counted
+// when it ended the game. Over the cap the cache is started afresh and holds only what the runs use; the old file stays until the next save replaces it.
+static long long pcache_max_mb(void) {
+    static long long v=-1;
+    if (v<0) { const char *e=getenv("DM_VK_PCACHE_MAX_MB"); v=e && *e ? strtoll(e,NULL,10) : 0; if (v<0) v=0; }
+    return v;
+}
 static size_t pcache_load(void) {
     VkPhysicalDeviceProperties2 props={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,&g_pcache_ids};
     vkGetPhysicalDeviceProperties2(V.pd,&props);
@@ -85,6 +105,14 @@ static size_t pcache_load(void) {
     int legacy=0;uint8_t digest[32];
     g_pcache_digest_valid=0;g_pcache_migrate=0;
     FILE *file=g_pcache_path[0] && !getenv("DM_VK_NOPCACHE") ? fopen(g_pcache_path,"rb") : NULL;
+    if (file && pcache_max_mb()>0) {
+        struct stat cap;   // before the size and header checks below: an over-cap file is neither read nor validated (g_pcache_digest_valid stays 0, so the next save writes)
+        if (!fstat(fileno(file),&cap) && S_ISREG(cap.st_mode) && cap.st_size>(off_t)pcache_max_mb()<<20) {
+            VKLOG("vk: saved pipeline cache of %lld MB is over DM_VK_PCACHE_MAX_MB %lld: not loaded, a fresh cache is started (the parts the last runs made at draws are made again from vk_gpl_seen.bin)",
+                  (long long)(cap.st_size>>20),pcache_max_mb());
+            fclose(file);file=NULL;
+        }
+    }
     if (file) {
         struct stat st;uint8_t prefix[32];size_t payload=0;
         int valid=!fstat(fileno(file),&st) && S_ISREG(st.st_mode) &&
@@ -129,6 +157,7 @@ static size_t pcache_load(void) {
         atomic_store_explicit(&g_pcache_size,bytes,memory_order_relaxed);
     }
     if (bytes) VKLOG("vk: loaded %zu pipeline-cache bytes for this device, driver and shader chain",bytes);
+    if (!vk_pcache_play_saves()) VKLOG("vk: pipeline cache saved only when the app goes to the background (DM_VK_PCACHE_BG_ONLY)");
     free(data);return bytes;
 }
 void vk_pipeline_cache_changed(void) { pcache_burst(atomic_fetch_add_explicit(&g_pcache_generation,1,memory_order_relaxed)+1); }

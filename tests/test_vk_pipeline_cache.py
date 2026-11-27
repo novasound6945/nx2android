@@ -53,7 +53,8 @@ static int sync_test(int fd) { syncs++; return fail_sync ? -1 : fsync(fd); }
 #define vkGetPhysicalDeviceProperties2 properties
 #define rename rename_test
 #define fsync sync_test
-#define VKLOG(...) ((void)0)
+static int cap_logs;
+#define VKLOG(fmt, ...) do { if (strstr(fmt,"is over DM_VK_PCACHE_MAX_MB")) cap_logs++; } while (0)
 #define LOG(format, ...) do { assert(strstr(format,"[RED] [vk] could not create an empty pipeline cache")); reds++; } while (0)
 #define VKCHK(x) assert((x)==VK_SUCCESS)
 #include "gfx_vk_pipeline_cache.inc"
@@ -61,6 +62,8 @@ static void disk(const void *data,size_t n) { FILE *f=fopen(g_pcache_path,"wb");
 static void *save_thread(void *unused) { (void)unused; vk_pipeline_cache_save(); return NULL; }
 int main(int argc,char **argv) {
     assert(argc==3); int mode=atoi(argv[2]); setenv("DM_ROOT",argv[1],1);
+    if (mode==6) setenv("DM_VK_PCACHE_MAX_MB","1",1);   // (the env helpers read once: before the first load)
+    if (mode==7) setenv("DM_VK_PCACHE_BG_ONLY","1",1);
     V.props.vendorID=123; V.props.deviceID=456; V.props.driverVersion=7; V.props.apiVersion=VK_API_VERSION_1_1;
     memset(V.props.pipelineCacheUUID,9,VK_UUID_SIZE);
     uint32_t h[4]={32,VK_PIPELINE_CACHE_HEADER_VERSION_ONE,123,456};
@@ -125,6 +128,25 @@ int main(int argc,char **argv) {
         for (int i=0;i<7;i++) { atomic_store(&g_pcache_size,sizes[i]); assert(pcache_gap()==steps[i]*15000000000ll); }
         return 0;
     }
+    if (mode==6) {
+        // a saved file over DM_VK_PCACHE_MAX_MB (1): neither read nor validated (it has the right header and a wrong size, which the validation would log as incompatible instead), a fresh cache is started
+        assert(cap_logs==0 && g_pcache_digest_valid);
+        assert(!truncate(g_pcache_path,(1<<20)+1024));
+        creates=0; pcache_load(); assert(loaded==0 && creates==1 && cap_logs==1 && !g_pcache_digest_valid);
+        // the next save writes (no digest to match) and replaces the old file
+        int prior=renames; vk_pipeline_cache_changed(); vk_pipeline_cache_save(); assert(renames==prior+1);
+        pcache_load(); assert(loaded==sizeof payload && cap_logs==1);
+        return 0;
+    }
+    if (mode==7) {
+        // DM_VK_PCACHE_BG_ONLY: a burst of new pipelines starts no save
+        assert(!vk_pcache_play_saves());
+        g_pcache_gap_ns=0; payload[63]=47; int prior=renames;
+        for (int i=0;i<PCACHE_BURST*2;i++) vk_pipeline_cache_changed();
+        usleep(200000); assert(renames==prior);
+        vk_pipeline_cache_save(); assert(renames==prior+1);   // (the save at the background still writes)
+        return 0;
+    }
     if (mode==4) {
         reject_empty=1; setenv("DM_VK_NOPCACHE","1",1); reds=0;
         pcache_load(); assert(!V.pcache && reds==1); unsetenv("DM_VK_NOPCACHE");
@@ -173,6 +195,8 @@ int main(int argc,char **argv) {
     def test_next_save_reuses_interrupted_temporary_file(self): self.check_case(3)
     def test_empty_cache_creation_failure_is_logged(self): self.check_case(4)
     def test_burst_of_new_pipelines_saves(self): self.check_case(5)
+    def test_saved_cache_over_the_cap_is_not_loaded(self): self.check_case(6)
+    def test_background_only_burst_does_not_save(self): self.check_case(7)
 
 
 if __name__ == '__main__': unittest.main()

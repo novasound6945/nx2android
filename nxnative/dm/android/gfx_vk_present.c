@@ -1488,7 +1488,8 @@ uint64_t mtl_present(const tex_t *t, double period, const int crop[4]) {
     if (shot_wanted(n)) shot(im, n);
     fastshot_frame(im, n);
     { void vk_pass_dump_poll(uint64_t done); uint64_t vk_fence_done(void); vk_pass_dump_poll(vk_fence_done()); void vk_pass_frame(void); vk_pass_frame(); void vk_tex_sweep(void); vk_tex_sweep(); }
-    if (n % 1800 == 0) {   // every ~30 s: the pipeline cache to disk on a thread of its own (an Android app can be killed without any exit path)
+    int vk_pcache_play_saves(void);   // gfx_vk_pipeline_cache.inc: 0 with DM_VK_PCACHE_BG_ONLY (saved only in the background)
+    if (n % 1800 == 0 && vk_pcache_play_saves()) {   // every ~30 s: the pipeline cache to disk on a thread of its own (an Android app can be killed without any exit path)
         void vk_pipeline_cache_save(void); pthread_t th; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
         pthread_create(&th, &a, (void *(*)(void *))(void *)vk_pipeline_cache_save, NULL); pthread_attr_destroy(&a);
     }

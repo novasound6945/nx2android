@@ -2336,13 +2336,25 @@ void vk_device_lost(const char *where, int result) {
 //   the uploaded images not drawn for TICK_IDLE presents, every empty image block, the freed pools' hardware buffers kept for reuse, the allocator's free pages, and the
 //   graphics pipelines not drawn with for DM_VK_PIPE_IDLE presents while under pressure (gfx_vk_exec.c vk_pipes_drop_idle: each holds memory of the driver's own)
 // DM_MEM_FLOOR_MB=0: never under pressure (everything kept, the prewarm makes every recorded pipeline); DM_MEM_TRIM_MB=0: no trim from MemAvailable (onLowMemory still trims).
-// A level is left only 256 MB above its threshold. A change of level and each trim write a line, and the [mem] line after them (memlog_main's, which DM_VK_MEMLOG=<s> writes every s seconds)
+// - the same levels from a memory stall (PSI, /proc/pressure/memory): the `some` avg10 at or over DM_MEM_PSI_SOME percent (default 1.0) is level 1, the `full` avg10 at or over
+//   DM_MEM_PSI_FULL (default 2.0) level 2; 0 turns one off. MemAvailable counts the file cache, and the game's data on a slow SD card is read through it: The Legend of Zelda:
+//   Echoes of Wisdom on a Retroid Pocket 6 (7.3 GB) was ended by lmkd ("device is not responding", a PSI kill: memory some avg10 16%, full avg10 13% at the kill, 138 MB free but
+//   1.66 GB of file cache) while MemAvailable stayed over DM_MEM_FLOOR_MB at every read and this governor never left level 0. The stall is what lmkd looks at, so it is read too
+// A level is left only 256 MB above its threshold (a PSI level: while the value is still at half its threshold). A change of level and each trim write a line, and the [mem] line after them (memlog_main's, which DM_VK_MEMLOG=<s> writes every s seconds)
 enum { TICK_AVAIL = 60, TICK_IDLE = 300 };   // presents: ~1-2 s and ~5-10 s at 60 and 30 fps
 static _Atomic int g_mem_low_req;
 void vk_mem_low(void) { atomic_store(&g_mem_low_req, 1); }
 static uint64_t env_u64(const char *k, uint64_t dflt) { const char *e = getenv(k); return e && *e ? strtoull(e, NULL, 10) : dflt; }
 long long vk_mem_floor_mb(void) { static long long v = -1; if (v < 0) v = (long long)env_u64("DM_MEM_FLOOR_MB", 1536); return v; }   // MB of MemAvailable; 0: never under pressure
 static uint64_t trim_mb(void) { static uint64_t v = ~0ull; if (v == ~0ull) v = env_u64("DM_MEM_TRIM_MB", 800); return v; }      // MB of MemAvailable; 0: no trim from it
+static int psi_mem(double *some10, double *full10) {   // /proc/pressure/memory's some and full avg10 (percent); 0 where the file cannot be read or parsed (the PSI trigger is then off)
+    char ps[256]; if (!slurp_small("/proc/pressure/memory", ps, sizeof ps)) return 0;
+    const char *s = strstr(ps, "some avg10="), *f = strstr(ps, "full avg10="); if (!s || !f) return 0;
+    *some10 = strtod(s + 11, NULL); *full10 = strtod(f + 11, NULL); return 1;
+}
+static double env_pct(const char *k, double dflt) { const char *e = getenv(k); return e && *e ? strtod(e, NULL) : dflt; }
+static double psi_some_thr(void) { static double v = -1; if (v < 0) { v = env_pct("DM_MEM_PSI_SOME", 1.0); if (v < 0) v = 0; } return v; }   // percent; 0: no level 1 from PSI
+static double psi_full_thr(void) { static double v = -1; if (v < 0) { v = env_pct("DM_MEM_PSI_FULL", 2.0); if (v < 0) v = 0; } return v; }   // percent; 0: no level 2 from PSI
 static uint64_t tex_idle(void) { static uint64_t v = ~0ull; if (v == ~0ull) v = env_u64("DM_VK_TEX_IDLE", 1800); return v; }   // presents; 0: images are kept, also under pressure
 static uint64_t pipe_idle(void) { static uint64_t v = ~0ull; if (v == ~0ull) v = env_u64("DM_VK_PIPE_IDLE", 1800); return v; }  // presents; 0: pipelines are kept
 long long vk_mem_avail_mb(void) { char mi[4096]; long kb = slurp_small("/proc/meminfo", mi, sizeof mi) ? kb_of(mi, "MemAvailable:") : -1; return kb < 0 ? -1 : kb >> 10; }
@@ -2410,8 +2422,17 @@ void vk_mem_tick(void) {
         lvl = asked ? 2 : avail < 0 ? 0 : trim_mb() && (uint64_t)avail < trim_mb() ? 2 : avail < floor_mb ? 1 : 0;   // (onLowMemory: until the next read)
         // a level is left only 256 MB above its threshold: Breath of the Wild plays at about the floor on the Thor, and went in and out of level 1 every few seconds
         if (lvl < prev && !asked && avail >= 0 && avail < (prev == 2 ? (long long)trim_mb() : floor_mb) + 256) lvl = prev;
+        int lp = 0; double some = 0, full = 0, st = psi_some_thr(), ft = psi_full_thr();
+        if (!asked && (st > 0 || ft > 0) && psi_mem(&some, &full)) {
+            lp = ft > 0 && full >= ft ? 2 : st > 0 && some >= st ? 1 : 0;
+            if (lp < prev) { if (prev == 2 && ft > 0 && full >= ft / 2) lp = 2; else if (prev >= 1 && st > 0 && some >= st / 2 && lp < 1) lp = 1; }
+        }
+        int by_psi = lp > lvl; if (lp > lvl) lvl = lp;
         atomic_store(&g_mem_pressure, lvl);
         if (lvl != prev) { static int n; if (n++ < 32) {
+            if (by_psi) VKLOG("memory: a memory stall (PSI some avg10 %.2f%%, full avg10 %.2f%%, DM_MEM_PSI_SOME %.2f, DM_MEM_PSI_FULL %.2f; MemAvailable %lld MB): %s", some, full, st, ft, avail,
+                              lvl == 2 ? "a trim" : "idle images and scratch blocks go, the prewarm stops");
+            else
             VKLOG("memory: %s (MemAvailable %lld MB, DM_MEM_FLOOR_MB %lld, DM_MEM_TRIM_MB %llu)", asked ? "Android says it is low on memory (onLowMemory): a trim" :
                   lvl == 2 ? "MemAvailable is under the trim level: a trim" : lvl == 1 ? "MemAvailable is under the floor: idle images and scratch blocks go, the prewarm stops" :
                   "memory to spare again: images, scratch blocks and pipelines are kept", avail, floor_mb, (unsigned long long)trim_mb());
