@@ -646,6 +646,54 @@ void vk_tex_mem(uint64_t idle, uint64_t *n, uint64_t *bytes, uint64_t *n_idle, u
             if (!tb && idle_img(im, idle)) { ++*n_idle; *idle_bytes += im->vk_bytes; } } }
     pthread_mutex_unlock(&g_img_mu);
 }
+// What the live images are (DM_VK_IMG_HIST, with each [mem] line): Luigi's Mansion 3 on an 8 GB device reached `images 1008 (2673 MB ...)` within 95 s and was killed, and the
+// trim freed 2 MB, as none of its images is packaged (its textures get their content from GPU copies, so idle_img never takes them). By kind (an attachment once, GPU-written,
+// packaged, other) with those not looked up for PKG_IDLE presents counted, and the 12 largest groups of one format and size. The stand-in of a block-compressed image
+// (bc_draw) counts in its image's bytes, as in vk_tex_mem. The fields are copied under g_img_mu; sorting and logging are after it
+typedef struct { uint64_t bytes; uint32_t w, h, d, layers, levels, samples; int kind, nvn, vk, idle; } hist_img;
+typedef struct { hist_img k; uint64_t bytes; uint32_t n, idle; } hist_grp;
+static int hist_key_cmp(const void *a, const void *b) {
+    const hist_img *x = a, *y = b;
+#define HC(f) if (x->f != y->f) return x->f < y->f ? -1 : 1;
+    HC(kind) HC(nvn) HC(vk) HC(w) HC(h) HC(d) HC(layers) HC(levels) HC(samples)
+#undef HC
+    return 0;
+}
+static int hist_grp_cmp(const void *a, const void *b) { uint64_t x = ((const hist_grp *)a)->bytes, y = ((const hist_grp *)b)->bytes; return x < y ? 1 : x > y ? -1 : 0; }
+void vk_tex_hist_log(void) {
+    static const char *const kn[4] = {"rt", "gpu_w", "packaged", "other"};
+    pthread_mutex_lock(&g_img_mu);
+    size_t cap = (size_t)g_img_n + 64, n = 0;
+    hist_img *v = malloc(cap * sizeof *v);
+    if (!v) { pthread_mutex_unlock(&g_img_mu); return; }
+    for (int tb = 0; tb < 2; tb++) { const nvn_hmap *m = tb ? &g_by_serial : &g_by_key;
+        for (uint32_t i = 0; i < m->cap && n < cap; i++) { const vkimg_t *im = m->vals[i]; if (!im) continue;
+            hist_img *e = &v[n++];
+            e->kind = im->rt_last ? 0 : im->gpu_w ? 1 : im->packaged ? 2 : 3;
+            e->bytes = im->vk_bytes + (im->bc_draw ? im->bc_draw->vk_bytes : 0);
+            e->nvn = im->nvn_format; e->vk = (int)im->fmt; e->w = im->w; e->h = im->h; e->d = im->d; e->layers = im->layers; e->levels = im->levels; e->samples = im->samples;
+            e->idle = g_tex_frame - im->used >= PKG_IDLE; } }
+    pthread_mutex_unlock(&g_img_mu);
+    uint64_t kb[4] = {0}, kib[4] = {0}; unsigned kc[4] = {0}, kic[4] = {0};
+    for (size_t i = 0; i < n; i++) { int k = v[i].kind; kc[k]++; kb[k] += v[i].bytes; if (v[i].idle) { kic[k]++; kib[k] += v[i].bytes; } }
+    VKLOG("[mem] images by kind: %s %u (%.0f MB, idle %u %.0f MB), %s %u (%.0f MB, idle %u %.0f MB), %s %u (%.0f MB, idle %u %.0f MB), %s %u (%.0f MB, idle %u %.0f MB)",
+          kn[0], kc[0], kb[0] / 1048576.0, kic[0], kib[0] / 1048576.0, kn[1], kc[1], kb[1] / 1048576.0, kic[1], kib[1] / 1048576.0,
+          kn[2], kc[2], kb[2] / 1048576.0, kic[2], kib[2] / 1048576.0, kn[3], kc[3], kb[3] / 1048576.0, kic[3], kib[3] / 1048576.0);
+    hist_grp *g = n ? malloc(n * sizeof *g) : NULL; size_t ng = 0;
+    if (g) {
+        qsort(v, n, sizeof *v, hist_key_cmp);
+        for (size_t i = 0; i < n; i++) {
+            if (!ng || hist_key_cmp(&g[ng - 1].k, &v[i])) { g[ng].k = v[i]; g[ng].bytes = 0; g[ng].n = g[ng].idle = 0; ng++; }
+            g[ng - 1].bytes += v[i].bytes; g[ng - 1].n++; g[ng - 1].idle += v[i].idle;
+        }
+        qsort(g, ng, sizeof *g, hist_grp_cmp);
+        for (size_t i = 0; i < ng && i < 12; i++) { const hist_grp *r = &g[i];
+            VKLOG("[mem] image group: %s nvn %#x vk %d %ux%ux%u layers %u levels %u samples %u: %u images, %.1f MB (%.1f MB each), idle %u",
+                  kn[r->k.kind], (unsigned)r->k.nvn, r->k.vk, (unsigned)r->k.w, (unsigned)r->k.h, (unsigned)r->k.d, (unsigned)r->k.layers, (unsigned)r->k.levels, (unsigned)r->k.samples,
+                  (unsigned)r->n, r->bytes / 1048576.0, r->bytes / 1048576.0 / r->n, (unsigned)r->idle); }
+    }
+    free(g); free(v);
+}
 // The keys are gathered first, 64 a pass, then deleted (a delete rehashes the table): a rescan from the start after each delete went over the whole table once per image,
 // under the lock the replay's texture lookups take, for each of the pools Pokémon Scarlet drops while a capture loads
 void vk_tex_drop_pool(const void *pool) {   // the pool is finalized: its textures' images go once the GPU is done with them

@@ -319,6 +319,7 @@ DM_VK_GPL_TRACE	int		debug	?	gfx_vk_gpl.inc
 DM_VK_GS_SPLIT	bool	0	profile	live	gfx_vk_exec.c	1 = split geometry-shader draws (gfx_vk_gs_split.c)
 DM_VK_HANG_S	float	1.5	debug	start	gfx_vk_core.c	seconds a submission may stay unfinished before it is taken for a GPU hang: one `[RED] [hang]` line, the pipelines first used since the last finished submission (vs / fs / gs keys, topology, integer views) and, with `DM_VK_CRUMBS=1`, the last pass the GPU finished, then the log is flushed to storage (fsync) before a device freeze can lose it; `0` waits without the watch
 DM_VK_IMG_BLOCKS	bool		debug	start	gfx_vk_core.c	small images take a slot of a shared memory block (default); 0: every image gets memory of its own (A/B)
+DM_VK_IMG_HIST	bool		debug	start	gfx_vk_core.c gfx_vk_tex.c	with each `[mem]` line (DM_VK_MEMLOG), the live images by kind (attachment, GPU-written, packaged, other) and their 12 largest groups by format and size, idle ones counted
 DM_VK_INT_OUT	bool		debug	start	gfx_vk_exec.c	0: float outputs into UINT / SINT colour targets are left float (no integer output variant)
 DM_VK_INVAL_KEEP	bool		profile	live	gfx_vk_exec.c	an invalidate-only barrier keeps the render pass open (SUPER ROBOT WARS T)
 DM_VK_LIN_BACK	bool		debug	live	gfx_vk_exec.c	what the GPU draws into a linear render target (NVN `LINEAR_RENDER_TARGET`) stays in the Vulkan image, as before (default: copied back to the texture's pool memory after the pass, so the CPU can read it; Super Mario Odyssey's ground fog reads its wave surface this way)

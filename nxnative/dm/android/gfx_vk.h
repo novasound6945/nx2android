@@ -169,6 +169,7 @@ void vk_defer_free_pipeline(VkPipeline p);                       // destroyed on
 uint64_t vk_pipes_drop_idle(uint64_t idle); uint64_t vk_pipes_live(void);   // gfx_vk_exec.c: graphics pipelines not drawn with for idle presents under pressure go (how many); live ones
 uint64_t vk_tex_drop_idle(uint64_t idle, uint64_t *n);           // the replay thread: uploaded images not looked up for idle presents go (bytes freed; gfx_vk_tex.c)
 void vk_tex_mem(uint64_t idle, uint64_t *n, uint64_t *bytes, uint64_t *n_idle, uint64_t *idle_bytes);   // live images and their memory, and those vk_tex_drop_idle would take
+void vk_tex_hist_log(void);                                      // DM_VK_IMG_HIST: the live images by kind and their largest groups, logged (gfx_vk_tex.c)
 void vk_lrz_forget(vkimg_t *im);                                 // an image is being dropped: the pass code forgets it (gfx_vk_exec.c)
 int vk_window_bottom_up(void);                                   // the game draws in lower-left origin mode: its window image is stored bottom-up (gfx_vk_exec.c)
 VkImageView vk_tex_view(const tex_t *t, const view_t *v, int dim, int arrayed, int as_attachment, vkimg_t **img_out);   // a view for sampling / storage / rendering

@@ -2411,6 +2411,7 @@ static void mem_line(const char *why) {
           (unsigned long long)vk_pipes_live(), __atomic_load_n(&g_scratch_bytes, __ATOMIC_RELAXED) / 1048576.0, (unsigned long long)__atomic_load_n(&g_spv_n, __ATOMIC_RELAXED),
           __atomic_load_n(&g_spv_bytes, __ATOMIC_RELAXED) / 1048576.0, (double)mallinfo().uordblks / 1048576.0, atomic_load(&g_mem_pressure));
 #undef LIVE
+    { static int hist = -1; if (hist < 0) { const char *e = getenv("DM_VK_IMG_HIST"); hist = e && *e && strcmp(e, "0"); } if (hist) vk_tex_hist_log(); }   // DM_VK_IMG_HIST (start-up, debugging)
 }
 void vk_mem_tick(void) {
     extern uint64_t g_tex_frame; static uint64_t t_avail, t_idle, t_trim; static int read;
