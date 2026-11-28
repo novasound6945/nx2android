@@ -21,6 +21,7 @@
 typedef struct __attribute__((packed)) { uint64_t key; uint32_t stage, spv_off, spv_len, refl_off, refl_len, spv_size; } bent;
 static const uint8_t *g_bundle; static uint32_t g_nent; static const bent *g_ent;
 static size_t g_bundle_len; static uint64_t g_bundle_h;   // (vk_bundle_hash)
+static char g_bundle_path[1024]; static struct stat g_bundle_st;   // the file mapped and its fstat: the content hash's record (gfx_vk_bundle_hash.inc)
 // Validate only the index before publishing pointers into the mapping. Payloads
 // and reflection headers stay untouched until their shader is requested.
 void vk_shaders_open(const char *path) {
@@ -39,7 +40,7 @@ void vk_shaders_open(const char *path) {
             e->refl_off < table_end || (uint64_t)e->refl_off + e->refl_len > sz || e->refl_len < 20) { bad++; continue; }
         raw += e->spv_size ? e->spv_size : e->spv_len; stored += e->spv_len; nz += e->spv_size != 0; }
     if (bad) { VKLOG("[RED] %s: invalid shader index (%u bad records, %u shaders, %llu bytes): nothing will be drawn", path, bad, n, (unsigned long long)sz); munmap((void *)b, (size_t)sz); return; }
-    g_bundle = b; g_nent = n; g_ent = t; g_bundle_len = (size_t)sz;
+    g_bundle = b; g_nent = n; g_ent = t; g_bundle_len = (size_t)sz; snprintf(g_bundle_path, sizeof g_bundle_path, "%s", path); g_bundle_st = st;
     VKLOG("shader bundle %s: version %u, %u shaders (%u zstd-compressed), %.1f MB; SPIR-V %.1f MB stored, %.1f MB decompressed", path, ver, n, nz, sz / 1048576.0, stored / 1048576.0, raw / 1048576.0);
 }
 static void bundle_open_once(void) {
@@ -840,15 +841,12 @@ VkPipelineLayout vk_pipeline_layout_gfx(VkDescriptorSetLayout sets[5], int nsets
 VkPipelineLayout vk_pipeline_layout_lib(VkDescriptorSetLayout sets[5], int nsets) { return layout_get(sets, nsets, 2 | 4); }
 // The bundle file's hash (vk_gpl.h gpl_hash64) and its shader count, for the shader preparation's reuse mark (gfx_vk_exec.c vk_gpl_prepare); 0 without a bundle
 #include "vk_gpl.h"
+#include "gfx_vk_bundle_hash.inc"
 static void bundle_hash_once(void) {   // with the load-time clean-ups' version and switches (spv_xf): other modules, another mark; and the dynamic uniform buffers' stages (other set layouts)
     spv_xf(); uint32_t xf[4] = {SPV_XF_VER, (uint32_t)g_xf_clip, (uint32_t)g_xf_caps, (uint32_t)vk_dyn_ubo_mode() | 0x44590000u};
-    g_bundle_h = gpl_hash64(g_bundle, g_bundle_len) ^ gpl_hash64(xf, sizeof xf) * 0x9E3779B97F4A7C15ull;
-    { const char *e = getenv("DM_VK_FS_NOKILL"); if (e && *e) g_bundle_h ^= gpl_hash64(e, strlen(e)) * 0xC2B2AE3D27D4EB4Full; }   // other modules for those shaders: another mark
-    // The hash read every page of the mapping; they stayed in the process's resident set (counted in its PSS and footprint) although only the shaders a run makes are
-    // read again. Final Fantasy Resonance's 1.2 GB bundle: footprint 3.1-3.4 GB at its title with the pipeline libraries, 2.0-2.1 GB without (no hash). Past the
-    // index they are given back (a read-only file mapping: a later read faults the page in from the file again)
-    { long pg = sysconf(_SC_PAGESIZE); size_t at = pg > 0 ? ((size_t)(12 + 32ull * g_nent) + (size_t)pg - 1) & ~((size_t)pg - 1) : g_bundle_len;
-      if (at < g_bundle_len) madvise((void *)(g_bundle + at), g_bundle_len - at, MADV_DONTNEED); } }
+    // the content hash: the one kept from an earlier start when the file is the same, else read whole in pieces, each given back to the page cache once hashed
+    // (gfx_vk_bundle_hash.inc); DM_VK_FS_NOKILL: other modules for those shaders, another mark
+    g_bundle_h = bundle_mark(bundle_content_hash(g_bundle, g_bundle_len, (size_t)(12 + 32ull * g_nent), g_bundle_path, &g_bundle_st), xf, getenv("DM_VK_FS_NOKILL")); }
 uint64_t vk_bundle_hash(uint32_t *nshaders) {
     bundle_auto(); static pthread_once_t once = PTHREAD_ONCE_INIT;
     *nshaders = g_bundle ? g_nent : 0; if (!g_bundle) return 0;

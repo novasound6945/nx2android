@@ -28,6 +28,16 @@ static inline uint64_t gpl_hash64(const void *p, size_t n) {   // FNV-1a over 8-
     for (; i < n; i++) h = (h ^ b[i]) * 1099511628211ull;
     return h;
 }
+// gpl_hash64 in pieces, the same value: gpl_hash64_more(gpl_hash64_begin(n), ...) over consecutive pieces of the n bytes, every piece but the last a multiple of 8 bytes
+// (the words: the tail is hashed by the last). gfx_vk_bundle_hash.inc hashes a bundle of gigabytes so, each piece given back to the page cache after it; the loops are
+// gpl_hash64's (tests/test_vk_bundle_hash.py checks the two agree)
+static inline uint64_t gpl_hash64_begin(size_t n) { return 1469598103934665603ull ^ (uint64_t)n; }
+static inline uint64_t gpl_hash64_more(uint64_t h, const void *p, size_t n) {
+    const uint8_t *b = (const uint8_t *)p; size_t i = 0;
+    for (; i + 8 <= n; i += 8) { uint64_t w; memcpy(&w, b + i, 8); h = (h ^ w) * 1099511628211ull; h ^= h >> 29; }
+    for (; i < n; i++) h = (h ^ b[i]) * 1099511628211ull;
+    return h;
+}
 static inline int gpl_id_same(const gpl_id *a, const gpl_id *b) { return !memcmp(a, b, offsetof(gpl_id, complete)); }   // the same bundle, driver and key (complete aside)
 static inline int gpl_id_up_to_date(const gpl_id *want, const gpl_id *have) { return gpl_id_same(want, have) && have->magic == GPL_ID_MAGIC && have->complete == 1; }
 static inline int gpl_id_read(const char *path, gpl_id *out) {   // 1 when the file holds one mark
