@@ -2,7 +2,7 @@
 # (files.json format 2), and nxnative/dm/android/datasync.h (built on the computer: datasync_fixture.c, with a folder as the server) downloads what the folder lacks,
 # unpacks the bundles (downloaded, or pushed by porter install) and refuses what is not the list's. A pack without the row is checked to stay as it was.
 # python -m unittest tests.test_datasync (a C compiler: $CC, else cc, clang or gcc; without one the sync's half is skipped, and says which names were tried)
-import atexit, base64, hashlib, io, json, os, shutil, subprocess, sys, tarfile, tempfile, types, unittest
+import atexit, base64, hashlib, io, json, os, shutil, struct, subprocess, sys, tarfile, tempfile, types, unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -36,11 +36,27 @@ def profile(bundles=(MAX, SIZE)):
     return types.SimpleNamespace(name='Bundle Test', id='0100000000B00000', package=PKG, env=['DM_ADAPTIVE_FPS=0'], settings={'overlay': '1'}, requires=[], bundles=bundles)
 
 
-def make_pack(t, name='Test-data', bundles=(MAX, SIZE), changed=None):
+def make_pack(t, name='Test-data', bundles=(MAX, SIZE), changed=None, shaders=None):   # shaders: the bytes of a shaders.dmsv for the pack (none: an OpenGL ES game's)
     src = t / f'src-{name}'; shutil.rmtree(src, ignore_errors=True); files = source(src, changed)
+    if shaders is not None: (src / 'shaders.dmsv').write_bytes(shaders)
     dst = t / name
-    datapack.build(dst, profile=profile(bundles), version='v65536', display='1.0.1', patched=src / 'mods', romfs=src / 'RomFS', shaders=None, aoc=src / 'aoc')
+    datapack.build(dst, profile=profile(bundles), version='v65536', display='1.0.1', patched=src / 'mods', romfs=src / 'RomFS', shaders=src / 'shaders.dmsv' if shaders is not None else None, aoc=src / 'aoc')
     return dst, files, publish.manifest(dst)
+
+
+def gpl_hash64(b):   # nxnative/dm/android/vk_gpl.h gpl_hash64: FNV-1a over little-endian 8-byte words (each followed by h ^= h >> 29), then the tail byte by byte
+    M = (1 << 64) - 1; h = 1469598103934665603 ^ len(b); n8 = len(b) // 8 * 8
+    for (w,) in struct.iter_unpack('<Q', b[:n8]): h = ((h ^ w) * 1099511628211) & M; h ^= h >> 29
+    for x in b[n8:]: h = ((h ^ x) * 1099511628211) & M
+    return h
+
+
+def dmsv(payload, seed):   # a shader bundle (gfx_vk_shader.c vk_shaders_open's format, version 2): its header, an index of 3 entries, then payload bytes
+    head = b'DMSV' + struct.pack('<II', 2, 3) + b''.join(struct.pack('<QIIIIII', 0x1000 + i, i & 1, 108, payload // 4, 108, 20, 0) for i in range(3))
+    return head + blob(payload, seed)
+
+
+REC = struct.Struct('<IIQqqQQQ32sQ')   # bundle_rec.h bundle_hash_rec (96 bytes): magic, ver, size, mtime s / ns, inode, index hash, content hash, the pack's SHA-256, check
 
 
 _built = {}
@@ -354,6 +370,89 @@ class Sync(unittest.TestCase):
         self.assertEqual(done, sorted(done)); self.assertGreater(done[-1], total * 3 // 4); self.assertTrue(all(t == total for *_, t in fast))
         self.assertEqual([k for _, k, _, _ in fast], sorted(k for _, k, _, _ in fast))   # (the file's number goes up with it)
         self.assertLessEqual(len(notes(1)), 3)   # 1 ms a read: the whole check is a few hundred ms of the clock, so a note or two after the first
+
+
+@unittest.skipUnless(CC, NO_CC)
+class WriteBack(unittest.TestCase):   # datasync.h ds_wb: a writer's bytes go to the card in steps (on Linux sync_file_range, else fdatasync / fsync), each dropped from the page
+    # cache once written out; the files come out the same, resumed or not. ds_bundle_kept: a downloaded shaders.dmsv's content hash kept for the host (bundle_rec.h)
+    @classmethod
+    def setUpClass(cls):
+        cls.t = Path(tempfile.mkdtemp(prefix='nx2a_test_dswb_'))
+        cls.shaders = dmsv(200_003, 'dmsv')   # (an odd size: its content hash ends in a tail of bytes)
+        cls.server, cls.files, cls.fj = make_pack(cls.t, 'server', shaders=cls.shaders)
+
+    @classmethod
+    def tearDownClass(cls): shutil.rmtree(cls.t, ignore_errors=True)
+
+    def root(self, name):
+        r = self.t / name; shutil.rmtree(r, ignore_errors=True); r.mkdir(); return r
+
+    def whole(self, r):
+        self.assertEqual(tree(r), self.files); self.assertEqual((r / 'shaders.dmsv').read_bytes(), self.shaders)
+        self.assertFalse((r / 'bundles').exists()); self.assertFalse([p for p in r.rglob('*') if p.name.endswith(('.part', '.new'))])
+
+    def way(self, x, steps=True):   # the write-back's lines: the way once, and what it did; on Windows, none (the files as before)
+        modes = [ln for ln in x['text'].splitlines() if 'the files written go to the card every' in ln]
+        done = [ln for ln in x['text'].splitlines() if ' MB written to the card in ' in ln]
+        if os.name == 'nt': self.assertEqual((modes, done), ([], []), x['text']); return 0
+        self.assertEqual(len(modes), 1, x['text']); self.assertIn('sync_file_range' if sys.platform.startswith('linux') else 'fsync', modes[0])
+        self.assertEqual(len(done), 1, x['text'])
+        n = int(done[0].split(' steps of ')[0].rsplit(' ', 1)[1])
+        if steps: self.assertGreater(n, 20, done[0])   # (16 KB steps: the bundles, the large files and the shaders, many steps each)
+        return n
+
+    def record(self, r):   # vk_bundle_hash.bin as the host reads it: (fields, the check good)
+        raw = (r / 'vk_bundle_hash.bin').read_bytes(); self.assertEqual(len(raw), REC.size)
+        f = REC.unpack(raw); return f, f[-1] == gpl_hash64(raw[:REC.size - 8])
+
+    def check_record(self, r):
+        (magic, ver, size, mt_s, mt_ns, ino, index_h, content_h, sha, check), good = self.record(r)
+        entry = next(f for f in self.fj['files'] if f['path'] == 'shaders.dmsv'); st = (r / 'shaders.dmsv').stat()
+        self.assertTrue(good); self.assertEqual((magic, ver, size), (0x31484244, 2, len(self.shaders)))
+        self.assertEqual(content_h, gpl_hash64(self.shaders), 'the content hash made on the way is gpl_hash64 of the file')
+        self.assertEqual(index_h, gpl_hash64(self.shaders[:12 + 32 * 3])); self.assertEqual(sha.hex(), entry['sha256'])
+        self.assertEqual(mt_s, int(st.st_mtime))
+
+    def test_steps_give_the_same_files(self):   # a fresh download in 16 KB steps: the same files, the way said once, many steps; the shaders' record written
+        r = self.root('fresh'); x = sync(self.server, r, '--wb-step', 16384)
+        self.assertEqual(x['result'], 'DONE', x['text']); self.whole(r); self.way(x)
+        self.assertEqual(sum('the download\'s threads' in ln for ln in x['text'].splitlines()), 1, x['text'])   # (the priority's line: once)
+        self.check_record(r); self.assertIn('shaders.dmsv: its content hash', x['text'])
+        y = sync(self.server, r, '--wb-step', 16384); self.assertEqual(y['result'], 'UPTODATE', y['text']); self.assertNotIn(' MB written to the card in ', y['text'])   # (nothing written)
+
+    def test_steps_and_resume(self):   # downloads broken off again and again at odd byte counts, in steps: each try goes on where the part ends, the files the same, and the
+        # shaders' content hash, made over the part read back and then the bytes that come, is the whole file's (a part that ends between two of its 8-byte words too)
+        r = self.root('resume'); step = (self.server / publish.FILES).stat().st_size + 20_003; cut = []
+        for i in range(80):
+            x = sync(self.server, r, '--break', step, '--wb-step', 16384)
+            p = r / 'shaders.dmsv.part'
+            if p.exists(): cut.append(p.stat().st_size)
+            if x['result'] != 'ERR_NET': break
+        self.assertEqual(x['result'], 'DONE', x['text']); self.whole(r); self.check_record(r)
+        self.assertGreater(len(cut), 3, cut); self.assertTrue(any(n % 8 for n in cut), cut)
+
+    def test_plain(self):   # DM_DL_GENTLE=0 (--plain): as before, said once; nothing of the write-back; the same files; the shaders' record still written (it costs no read)
+        r = self.root('plain'); x = sync(self.server, r, '--plain', '--wb-step', 16384)
+        self.assertEqual(x['result'], 'DONE', x['text']); self.whole(r); self.check_record(r)
+        self.assertIn('DM_DL_GENTLE=0: the files written as before', x['text'])
+        self.assertNotIn('the files written go to the card', x['text']); self.assertNotIn(' MB written to the card in ', x['text']); self.assertNotIn("the download's threads", x['text'])
+
+    def test_record_replaced_and_not_for_other_bytes(self):   # a new pack's shaders: a new record; a shaders.dmsv that is not a bundle: none written, the old one left
+        r = self.root('replace'); self.assertEqual(sync(self.server, r)['result'], 'DONE'); old = self.record(r)[0]
+        s2, _, fj2 = make_pack(self.t, 'server-new-shaders', shaders=dmsv(150_000, 'other'))
+        x = sync(s2, r); self.assertEqual(x['result'], 'DONE', x['text']); self.assertIn('shaders.dmsv', x['fetched'])
+        new, good = self.record(r); body = (r / 'shaders.dmsv').read_bytes()
+        self.assertTrue(good); self.assertNotEqual(new[7], old[7]); self.assertEqual(new[7], gpl_hash64(body))
+        self.assertEqual(new[8].hex(), next(f['sha256'] for f in fj2['files'] if f['path'] == 'shaders.dmsv'))
+        s3, _, _ = make_pack(self.t, 'server-not-a-bundle', shaders=b'not a bundle at all')
+        x = sync(s3, r); self.assertEqual(x['result'], 'DONE', x['text']); self.assertIn('shaders.dmsv is not a shader bundle this app reads', x['text'])
+        self.assertEqual(self.record(r)[0], new)   # (the host's key, the pack's SHA-256, no longer fits it: it hashes the file itself)
+
+    def test_header_says_the_numbers(self):   # the step and the record's layout as the report and the host read them
+        h = (REPO / 'nxnative/dm/android/datasync.h').read_text(encoding='utf-8'); b = (REPO / 'nxnative/dm/android/bundle_rec.h').read_text(encoding='utf-8')
+        self.assertIn('#define DS_WB_STEP (16u << 20)', h); self.assertIn('#define BUNDLE_HASH_VER 2u', b); self.assertIn('sizeof(bundle_hash_rec) == 96', b)
+        self.assertIn('#include "bundle_rec.h"', (REPO / 'nxnative/dm/android/gfx_vk_bundle_hash.inc').read_text(encoding='utf-8'))
+        self.assertNotRegex(h, r'#include\s*[<"](vulkan|gfx_vk)', 'datasync.h needs no Vulkan')
 
 
 @unittest.skipUnless(CC, NO_CC)

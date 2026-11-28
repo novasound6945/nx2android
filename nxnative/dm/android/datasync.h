@@ -25,8 +25,14 @@
 #include <sys/stat.h>
 #include <time.h>
 #ifndef _WIN32
+#include <fcntl.h>      // posix_fadvise, F_DUPFD_CLOEXEC (the write-back: ds_wb)
 #include <unistd.h>
 #endif
+#ifdef __linux__
+#include <sys/resource.h>   // setpriority (ds_lower_prio)
+#include <sys/syscall.h>    // sync_file_range, ioprio_set, gettid
+#endif
+#include "bundle_rec.h"     // the shader bundle's content hash record, written as the bundle downloads (ds_get)
 #ifdef _WIN32
 #include <direct.h>
 #define ds_mkdir(p) _mkdir(p)
@@ -416,6 +422,7 @@ typedef int (*ds_sink)(void *u, const void *b, size_t n);   // 0 to go on
 typedef struct { char etag[128], modified[64]; } ds_val;
 typedef int (*ds_fetch_fn)(void *u, const char *rel, uint64_t from, uint64_t *start, int64_t *total, int *http, const ds_val *cond, ds_val *got, ds_sink sink, void *su);
 typedef struct { int phase, files, file_no; uint64_t total, done, net; char file[256]; } ds_progress;   // net: bytes that came over the network (the speed); done also counts a resumed part's bytes
+typedef struct { uint64_t bytes, steps, wait_ns, wait_max_ns; } ds_wbst;   // a sync's write-back (ds_wb): the bytes sent through it, its steps, the time waited for the card, the longest wait
 typedef struct {
     const char *root, *package;                       // the files folder; the app's package (a list of another app's pack is refused)
     const char *alias;                                // NULL or "": none; else the package of the pack this app reads too (an APK renamed by porter apk-update --package
@@ -431,7 +438,12 @@ typedef struct {
     int fixed;                         // the last ds_sync: the files it wrote (downloaded or taken out of a bundle) to make the folder the list's
     int64_t (*clock)(void *u); void *cu;   // ms, for how often the check notes its progress (DS_NOTE_MS); NULL: the monotonic clock (a test gives its own)
     int64_t note_t;                    // (when the check last noted)
+    int plain;                         // 1: the files written as before the write-back (ds_wb): nothing synced or dropped from the page cache, the threads at their own
+                                       // priority (DM_DL_GENTLE=0, an A/B: datasync_android.c dl_plain)
+    uint32_t wb_step;                  // the write-back's step in bytes (0: DS_WB_STEP; tests/datasync_fixture.c --wb-step gives a small one)
+    ds_wbst wb;                        // the last ds_sync's write-back (its log line)
 } ds_ctx;
+#define DS_GENTLE 1   // (ds_ctx.plain and .wb_step: tests/datasync_fixture.c's --plain and --wb-step)
 #define DS_VERIFY 1   // (ds_ctx.verify and .fixed: tests/datasync_fixture.c's --verify)
 #define DS_ALIAS 1   // (ds_ctx.alias: tests/datasync_fixture.c's --alias)
 static int ds_mine(const ds_ctx *c, const char *package) {   // a pack of package is this app's: its own package, or the pack's it reads (ds_ctx.alias)
@@ -457,6 +469,201 @@ static void ds_note_due(ds_ctx *c) {   // a note when DS_NOTE_MS went by since t
 }
 static void ds_path(char *out, size_t cap, const ds_ctx *c, const char *rel) { snprintf(out, cap, "%s/%s", c->root, rel); }
 static const char *ds_local_name(const char *rel) { return !strcmp(rel, "env.txt") ? DS_ENV_PACK : rel; }   // where the pack's copy of a file is kept
+
+// ---- the write-back: what the download and the unpack write goes to the card as it comes, and leaves the page cache once it is there ----
+// Written through stdio and never synced, a download left its bytes dirty in the page cache until the kernel's flusher wrote them out in bursts (dirty_ratio 20 % of
+// the memory: hundreds of MB, past 1 GB) to a slow SD card. On a Retroid Pocket 6 (8 GB, the data on an exFAT SD card) lmkd killed the VPN app and many background
+// apps three times while or right after such a download (kill reason 1, a PSI memory "full" stall): a 2.2 GB shaders.dmsv finished and the game started 15 s later
+// (MemFree 157 MB, Cached 3.3 GB at the kill); a 14.8 GB download beside another game (PSI io some 13.1 / full 9.8, mem full 3.7 avg10). Starts without a download kept it.
+// So a writer's bytes go in steps of DS_WB_STEP: once a step is written its write-out is started (sync_file_range SYNC_FILE_RANGE_WRITE, which does not wait), and the
+// step before it is waited for (WAIT_BEFORE | WRITE | WAIT_AFTER) and dropped from the page cache (posix_fadvise DONTNEED: clean pages, just written out). A writer has at
+// most two steps in memory, and a download goes no faster than the card writes. A file ends with all of it waited for and dropped (a completed file leaves nothing in
+// the page cache, and the game that starts next does not meet its write-out). An unpacker writes many small files: each is handed over once written (its own
+// descriptor, closed when its bytes are on the card), and a step ends after DS_WB_STEP / DS_UNPACKERS bytes or DS_WB_SEGS files, so the unpackers together hold about
+// what one download does. Without sync_file_range (not Linux; 32-bit; a file system that refuses it: EINVAL, ENOSYS, ...) each step is fdatasync'd (fsync on macOS)
+// and then dropped; without that either, the system's write-back as before. The way is decided once a process (the files folder is one file system) and logged once.
+// 16 MB: two steps are 32 MB a writer against the hundreds of MB the flusher let gather; an SD card's allocation unit is 4-16 MB, so a step's write-out is one long
+// sequential write; a 2.2 GB file is 140 steps (a few syscalls each); and at 30 MB/s a step is written out in about 0.5 s, about the time the next one takes to download,
+// so a card that keeps up does not hold the stream. DM_DL_GENTLE=0 (ds_ctx.plain): as before, for an A/B
+#ifndef DS_WB_STEP
+#define DS_WB_STEP (16u << 20)
+#endif
+#define DS_WB_SEGS 16      // the pieces (a file's bytes, or a run of them) a step keeps: an unpacker's step ends at this many files, each a descriptor held open until then
+#define DS_NICE 10         // the download's threads' nice (Android's THREAD_PRIORITY_BACKGROUND)
+#define DS_IOPRIO_BE 7     // and their I/O priority: best-effort, its lowest level (ds_lower_prio)
+enum { DS_WB_UNSET, DS_WB_RANGE, DS_WB_SYNC, DS_WB_NONE };
+#if defined(__linux__) && defined(__LP64__) && defined(SYS_sync_file_range)   // (64-bit: its two 64-bit arguments one register each)
+#define DS_SFR 1
+#endif
+#ifdef __APPLE__
+#define DS_FSYNC_NAME "fsync"
+#else
+#define DS_FSYNC_NAME "fdatasync"
+#endif
+typedef struct { int fd, own; int64_t off, len; } ds_wseg;   // own: the descriptor is the write-back's (an unpacked file's), closed once this piece is waited for
+typedef struct { const ds_ctx *c; uint64_t step, cur; ds_wseg s[2][DS_WB_SEGS]; int n[2], k, err, on; ds_wbst st; } ds_wb;   // s[k]: the step being written; s[!k]: the one before
+static int64_t ds_now_ns(void) {
+    struct timespec t;
+#ifdef _WIN32
+    timespec_get(&t, TIME_UTC);
+#else
+    clock_gettime(CLOCK_MONOTONIC, &t);
+#endif
+    return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+static void ds_wbst_add(ds_wbst *a, const ds_wbst *b) { a->bytes += b->bytes; a->steps += b->steps; a->wait_ns += b->wait_ns; if (b->wait_max_ns > a->wait_max_ns) a->wait_max_ns = b->wait_max_ns; }
+#ifdef _WIN32   // (the computer's test on Windows: the files as before)
+static int ds_wb_mode(const ds_ctx *c) { (void)c; return DS_WB_NONE; }
+static int ds_fileno(FILE *f) { (void)f; return -1; }
+static int ds_dup(FILE *f) { (void)f; return -1; }
+static void ds_close(int fd) { (void)fd; }
+static void ds_wb_start(ds_wb *w, const ds_wseg *g) { (void)w; (void)g; }
+static void ds_wb_wait(ds_wb *w, const ds_wseg *g) { (void)w; (void)g; }
+static void ds_drop(const ds_ctx *c, int fd, int64_t off, int64_t len) { (void)c; (void)fd; (void)off; (void)len; }
+#else
+static int ds_wb_g;   // the process's way (DS_WB_*), decided at the first file written
+static int ds_fileno(FILE *f) { return fileno(f); }
+static int ds_dup(FILE *f) { return fcntl(fileno(f), F_DUPFD_CLOEXEC, 0); }   // -1 (EMFILE): that file is written as before
+static void ds_close(int fd) { if (fd >= 0) close(fd); }
+static int ds_unsupported(int e) { return e == EINVAL || e == ENOSYS || e == ESPIPE || e == EOPNOTSUPP || e == ENOTSUP || e == EROFS; }   // the file system has not that way
+static int ds_wb_mode(const ds_ctx *c) {
+    int m = __atomic_load_n(&ds_wb_g, __ATOMIC_ACQUIRE), z = DS_WB_UNSET;
+    if (m) return m;
+#ifdef DS_SFR
+    m = DS_WB_RANGE;
+#else
+    m = DS_WB_SYNC;
+#endif
+    if (__atomic_compare_exchange_n(&ds_wb_g, &z, m, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        double mb = (c->wb_step ? c->wb_step : DS_WB_STEP) / 1048576.0;
+#ifdef POSIX_FADV_DONTNEED
+        const char *drop = "dropped from the page cache";
+#else
+        const char *drop = "left in the page cache (no posix_fadvise on this system)";
+#endif
+        if (m == DS_WB_RANGE) DS_LOG(c, "data: the files written go to the card every %g MB as they come (sync_file_range): each step's write-out started, the one before waited for and %s", mb, drop);
+        else DS_LOG(c, "data: the files written go to the card every %g MB (" DS_FSYNC_NAME ": no sync_file_range here), then %s", mb, drop);
+    }
+    return __atomic_load_n(&ds_wb_g, __ATOMIC_ACQUIRE);
+}
+static void ds_wb_down(const ds_ctx *c, int from, int to, const char *what, int e) {   // a way the file system refused: the next one, for the rest of the process (said once)
+    int f = from;
+    if (__atomic_compare_exchange_n(&ds_wb_g, &f, to, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        DS_LOG(c, "data: %s failed (errno %d): the files written %s", what, e, to == DS_WB_SYNC ? "go to the card with " DS_FSYNC_NAME " at each step instead" : "are left to the system's write-back");
+}
+static void ds_drop(const ds_ctx *c, int fd, int64_t off, int64_t len) {   // pages of fd read or written out (clean) given back to the page cache; len 0: to the end
+#ifdef POSIX_FADV_DONTNEED
+    if (!c->plain && fd >= 0) posix_fadvise(fd, (off_t)off, (off_t)len, POSIX_FADV_DONTNEED);
+#else
+    (void)c; (void)fd; (void)off; (void)len;
+#endif
+}
+static void ds_wb_start(ds_wb *w, const ds_wseg *g) {   // a piece's write-out started, not waited for
+#ifdef DS_SFR
+    if (ds_wb_mode(w->c) != DS_WB_RANGE) return;
+    long r; while ((r = syscall(SYS_sync_file_range, (long)g->fd, (long)g->off, (long)g->len, 2L /* SYNC_FILE_RANGE_WRITE */)) && errno == EINTR) {}
+    if (r) { int e = errno; if (ds_unsupported(e)) ds_wb_down(w->c, DS_WB_RANGE, DS_WB_SYNC, "sync_file_range", e); else if (!w->err) w->err = e; }
+#else
+    (void)w; (void)g;
+#endif
+}
+static void ds_wb_wait(ds_wb *w, const ds_wseg *g) {   // a piece on the card, then out of the page cache
+    int64_t t0 = ds_now_ns(); int m = ds_wb_mode(w->c);
+#ifdef DS_SFR
+    if (m == DS_WB_RANGE) {
+        long r; while ((r = syscall(SYS_sync_file_range, (long)g->fd, (long)g->off, (long)g->len, 7L /* WAIT_BEFORE | WRITE | WAIT_AFTER */)) && errno == EINTR) {}
+        if (r) { int e = errno; if (ds_unsupported(e)) { ds_wb_down(w->c, DS_WB_RANGE, DS_WB_SYNC, "sync_file_range", e); m = ds_wb_mode(w->c); } else if (!w->err) w->err = e; }
+    }
+#endif
+    if (m == DS_WB_SYNC) {
+#ifdef __APPLE__
+        int r; while ((r = fsync(g->fd)) && errno == EINTR) {}
+#else
+        int r; while ((r = fdatasync(g->fd)) && errno == EINTR) {}
+#endif
+        if (r) { int e = errno; if (ds_unsupported(e)) ds_wb_down(w->c, DS_WB_SYNC, DS_WB_NONE, DS_FSYNC_NAME, e); else if (!w->err) w->err = e; }
+    }
+    ds_drop(w->c, g->fd, g->off, g->len);
+    uint64_t dt = (uint64_t)(ds_now_ns() - t0); w->st.wait_ns += dt; if (dt > w->st.wait_max_ns) w->st.wait_max_ns = dt;
+}
+#endif
+static void ds_wb_init(ds_wb *w, const ds_ctx *c, uint64_t step) { memset(w, 0, sizeof *w); w->c = c; w->step = step ? step : 1; w->on = !c->plain && ds_wb_mode(c) != DS_WB_NONE; }
+static void ds_wb_step(ds_wb *w) {   // the step being written: its write-out started; the one before: waited for, dropped, its handed-over files closed
+    int c = w->k, p = !w->k;
+    for (int i = 0; i < w->n[c]; i++) ds_wb_start(w, &w->s[c][i]);
+    for (int i = 0; i < w->n[p]; i++) { ds_wb_wait(w, &w->s[p][i]); if (w->s[p][i].own) ds_close(w->s[p][i].fd); }
+    if (w->n[c]) w->st.steps++;
+    w->n[p] = 0; w->k = p; w->cur = 0;
+}
+static void ds_wb_add(ds_wb *w, int fd, int64_t off, int64_t len) {   // len bytes just written at off through fd (in the file already: no stdio buffer between)
+    if (!w->on || fd < 0 || len <= 0) return;
+    w->st.bytes += (uint64_t)len;
+    ds_wseg *s = w->s[w->k]; int n = w->n[w->k];
+    if (n && s[n - 1].fd == fd && !s[n - 1].own && s[n - 1].off + s[n - 1].len == off) s[n - 1].len += len;
+    else {
+        if (n == DS_WB_SEGS) { ds_wb_step(w); s = w->s[w->k]; n = 0; }
+        s[n].fd = fd; s[n].own = 0; s[n].off = off; s[n].len = len; w->n[w->k] = n + 1;
+    }
+    if ((w->cur += (uint64_t)len) >= w->step) ds_wb_step(w);
+}
+static void ds_wb_give(ds_wb *w, int fd) {   // fd's file written whole: closed once its last piece is waited for (at once when none waits)
+    for (int j = 0; j < 2; j++) { int b = j ? !w->k : w->k; for (int i = w->n[b] - 1; i >= 0; i--) if (w->s[b][i].fd == fd) { w->s[b][i].own = 1; return; } }
+    ds_close(fd);
+}
+static void ds_wb_forget(ds_wb *w, int fd) {   // fd's pieces taken out, not waited for (the file is cut short or removed)
+    for (int b = 0; b < 2; b++) { int m = 0; for (int i = 0; i < w->n[b]; i++) if (w->s[b][i].fd != fd) w->s[b][m++] = w->s[b][i]; w->n[b] = m; }
+}
+static int ds_wb_finish(ds_wb *w) {   // everything on the card and out of the page cache, the handed-over files closed: 0, or the first write-out's errno (the card's)
+    ds_wb_step(w); ds_wb_step(w);   // (the step being written started and the one before waited for; then that one waited for)
+    return w->err;
+}
+// The download's threads (ds_sync's caller, the unpackers) below the game's: nice DS_NICE (more than that kept) and the I/O priority best-effort DS_IOPRIO_BE, which the
+// write-outs they start (ds_wb) carry. Not the idle class: under a game reading the card it is served only when nothing else waits, and a download held so long that its
+// socket stops being read can be dropped by the server (a resume, bytes again). Linux takes both from an app's own thread without a capability; bionic's seccomp lets
+// 64-bit code call ioprio_set (32-bit Android: not tried). Logged once a process (say), with what was refused. The app's sync and check threads are their own: kept so
+static int ds_prio_said;
+static void ds_lower_prio(const ds_ctx *c, int say) {
+    if (c->plain) return;
+#ifdef __linux__
+    long tid = syscall(SYS_gettid); char a[80], b[120];
+    errno = 0; int cur = getpriority(PRIO_PROCESS, (id_t)tid), ce = errno, ne = 0;
+    if (ce || cur < DS_NICE) ne = setpriority(PRIO_PROCESS, (id_t)tid, DS_NICE) ? errno : 0;
+#if defined(SYS_ioprio_set) && (!defined(__ANDROID__) || defined(__LP64__))
+    int ie = syscall(SYS_ioprio_set, 1L /* IOPRIO_WHO_PROCESS */, tid, (2L << 13) | DS_IOPRIO_BE /* IOPRIO_CLASS_BE */) ? errno : 0;
+    if (ie) snprintf(b, sizeof b, "I/O priority best-effort %d refused (errno %d)", DS_IOPRIO_BE, ie); else snprintf(b, sizeof b, "I/O priority best-effort %d", DS_IOPRIO_BE);
+#else
+    snprintf(b, sizeof b, "I/O priority not set (no ioprio_set for 32-bit code)");
+#endif
+    if (!say || __atomic_exchange_n(&ds_prio_said, 1, __ATOMIC_ACQ_REL)) return;
+    if (ne) snprintf(a, sizeof a, "nice %d refused (errno %d)", DS_NICE, ne); else snprintf(a, sizeof a, "nice %d", !ce && cur > DS_NICE ? cur : DS_NICE);
+    DS_LOG(c, "data: the download's threads at %s, %s (the game's threads keep theirs)", a, b);
+#else
+    if (say && !ds_prio_said) { ds_prio_said = 1; DS_LOG(c, "data: the download's threads keep their priority (no thread's own nice or I/O priority on this system)"); }
+#endif
+}
+// The shader bundle just downloaded (dst, its SHA-256 the list's): its content hash, made as it came (bundle_rec.h bundle_hstream), kept in BUNDLE_HASH_FILE with its
+// size, its index's hash and the list's SHA-256, so the host's first start after the download reads nothing of it (gfx_vk_bundle_hash.inc)
+static void ds_bundle_kept(const ds_ctx *c, const ds_file *f, const char *dst, uint64_t content) {
+    bundle_hash_rec r; memset(&r, 0, sizeof r); ds_stat_t st; uint8_t head[12], buf[65536]; char p[1100]; uint64_t il = 0;
+    FILE *b = fopen(dst, "rb");
+    int ok = b && fread(head, 1, 12, b) == 12 && (il = bundle_index_len(head, f->size)) && !ds_stat(dst, &st) && (uint64_t)st.st_size == f->size && !bundle_sha_raw(f->sha, r.sha256);
+    if (ok) {   // the index: its first 12 + 32 n bytes, read back (a few MB at most, which every start reads too)
+        bundle_hstream ih; bundle_hs_begin(&ih, il); bundle_hs_more(&ih, head, 12);
+        for (uint64_t left = il - 12; ok && left;) { size_t k = left < sizeof buf ? (size_t)left : sizeof buf; ok = fread(buf, 1, k, b) == k; bundle_hs_more(&ih, buf, k); left -= k; }
+        r.index_h = bundle_hs_end(&ih);
+    }
+    if (b) fclose(b);
+    if (!ok) { DS_LOG(c, "data: %s is not a shader bundle this app reads (or cannot be read back): no content hash kept, the shader preparation hashes it", f->path); return; }
+    r.size = f->size; r.mtime_s = (int64_t)st.st_mtime; r.ino = (uint64_t)st.st_ino; r.content_h = content;
+#if defined(__APPLE__)
+    r.mtime_ns = st.st_mtimespec.tv_nsec;
+#elif !defined(_WIN32)
+    r.mtime_ns = st.st_mtim.tv_nsec;
+#endif
+    ds_path(p, sizeof p, c, BUNDLE_HASH_FILE); int e = bundle_rec_write(p, &r);
+    if (e) DS_LOG(c, "[RED] data: cannot write " BUNDLE_HASH_FILE " (errno %d): the shader preparation hashes %s whole", e, f->path);
+    else DS_LOG(c, "data: %s: its content hash %016llx kept in " BUNDLE_HASH_FILE " (the shader preparation reads nothing more of it)", f->path, (unsigned long long)content);
+}
 
 typedef struct { char *b; size_t n, cap, max; } ds_mem;
 static int ds_mem_sink(void *u, const void *b, size_t n) { ds_mem *m = u; if (m->n + n > m->max) return 1;
@@ -533,10 +740,15 @@ static void ds_val_save(const ds_ctx *c, const char *id, const ds_val *v, const 
     int n = snprintf(t, sizeof t, "%s\n%s\n%s\n", id, v->etag, v->modified);
     if (n <= 0 || (size_t)n >= sizeof t || ds_write(p, t, (size_t)n)) remove(p);   // without them the next sync downloads the list again: no harm
 }
-static int ds_hash_file(const char *path, char out[65], ds_ctx *c, uint64_t *done) {   // 0, or -1 when it cannot be read
+// 0, or -1 when it cannot be read. The pages read given back to the page cache every DS_WB_STEP (a check of the whole pack read gigabytes: the other apps' pages went)
+static int ds_hash_file(const char *path, char out[65], ds_ctx *c, uint64_t *done) {
     FILE *f = fopen(path, "rb"); if (!f) return -1;
-    ds_sha s; ds_sha_init(&s); static uint8_t b[1 << 20]; size_t k;
-    while ((k = fread(b, 1, sizeof b, f)) > 0) { ds_sha_update(&s, b, k); if (done) { *done += k; ds_note_due(c); } }   // (the bytes hashed are the check's progress)
+    ds_sha s; ds_sha_init(&s); static uint8_t b[1 << 20]; size_t k; uint64_t at = 0, since = 0;
+    while ((k = fread(b, 1, sizeof b, f)) > 0) {
+        ds_sha_update(&s, b, k); if (done) { *done += k; ds_note_due(c); }   // (the bytes hashed are the check's progress)
+        at += k; if ((since += k) >= DS_WB_STEP) { ds_drop(c, ds_fileno(f), (int64_t)(at - since), (int64_t)since); since = 0; }
+    }
+    ds_drop(c, ds_fileno(f), (int64_t)(at - since), 0);
     int bad = ferror(f); fclose(f); if (bad) return -1;
     ds_sha_hex(&s, out); return 0;
 }
@@ -584,50 +796,66 @@ static char *ds_env_merge(const char *cur, const char *prev_pack, const char *pa
     return out;
 }
 
-typedef struct { FILE *f; ds_sha *s; ds_ctx *c; uint64_t got, cap, have; int64_t t; const uint64_t *start; const char *part; int begun; } ds_dl;
+// gh: the shader bundle's content hash (bundle_rec.h), made over the same bytes in the same order; NULL for any other file
+typedef struct { FILE *f; ds_sha *s; ds_ctx *c; uint64_t got, cap, have; int64_t t; const uint64_t *start; const char *part; int begun; ds_wb *wb; bundle_hstream *gh; } ds_dl;
 static int ds_dl_sink(void *u, const void *b, size_t n) {
     ds_dl *d = u;
     if (!d->begun) {   // the first bytes: where they start is known now. A server that ignored the Range header sends the whole file: the part starts again
         d->begun = 1;
         if (*d->start != d->have) {
             if (*d->start) return 3;
+            ds_wb_forget(d->wb, ds_fileno(d->f));   // (the part's bytes go: nothing of them to wait for)
             if (!(d->f = freopen(d->part, "wb", d->f))) return 2;
-            ds_sha_init(d->s); d->c->pr.done -= d->have; d->got = 0;
+            setvbuf(d->f, NULL, _IONBF, 0);
+            ds_sha_init(d->s); if (d->gh) bundle_hs_begin(d->gh, d->cap); d->c->pr.done -= d->have; d->got = 0;
         }
     }
     if (d->got + n > d->cap) return 1;   // more than the list says: not this file
     if (fwrite(b, 1, n, d->f) != n) return 2;
-    ds_sha_update(d->s, b, n); d->got += n; d->c->pr.done += n; d->c->pr.net += n;
+    ds_wb_add(d->wb, ds_fileno(d->f), (int64_t)d->got, (int64_t)n);   // (unbuffered: the bytes are in the file)
+    if (d->wb->err) return 2;   // a write-out the card failed (ds_get says it)
+    ds_sha_update(d->s, b, n); if (d->gh) bundle_hs_more(d->gh, b, n); d->got += n; d->c->pr.done += n; d->c->pr.net += n;
     if ((d->t += (int64_t)n) >= (1 << 20)) { d->t = 0; ds_note(d->c); }
     return 0;
 }
-// One file into <dst>.part, resumed where an earlier try left it; 0 once it is complete and its hash is the list's (then renamed to dst)
+// One file into <dst>.part, resumed where an earlier try left it; 0 once it is complete and its hash is the list's (then renamed to dst). Its bytes go to the card in
+// steps as they come (ds_wb), and none is left in the page cache when it ends, broken off or whole. The shader bundle's content hash is made on the way (ds_bundle_kept)
 static int ds_get(ds_ctx *c, const ds_file *f, const char *dst) {
     char part[1100]; snprintf(part, sizeof part, "%s.part", dst);
     if (ds_mkdirs(part)) { snprintf(c->err, sizeof c->err, "cannot make the folder of %s (errno %d)", f->path, errno); return DS_ERR_DISK; }
     int64_t have = ds_size(part); if (have < 0 || (uint64_t)have > f->size) have = 0;
     ds_sha s; ds_sha_init(&s);
+    bundle_hstream gh, *ghp = f->bundle < 0 && !strcmp(f->path, BUNDLE_REL) ? &gh : NULL; if (ghp) bundle_hs_begin(ghp, f->size);
     FILE *fp = fopen(part, have ? "r+b" : "wb"); if (!fp) { snprintf(c->err, sizeof c->err, "cannot write %.200s (errno %d)", part, errno); return DS_ERR_DISK; }
+    setvbuf(fp, NULL, _IONBF, 0);   // (each piece straight to the file: the write-back's steps are of the file's bytes)
     c->pr.done += (uint64_t)have; ds_note(c);   // counted before the part is read back for the hash (a 1 GB part takes seconds: the bar showed 0% meanwhile)
-    if (have) {   // the part already there goes into the hash
-        static uint8_t b[1 << 20]; uint64_t left = (uint64_t)have; size_t k;
-        while (left && (k = fread(b, 1, left < sizeof b ? (size_t)left : sizeof b, fp)) > 0) { ds_sha_update(&s, b, k); left -= k; }
-        if (left) { c->pr.done -= (uint64_t)have; have = 0; ds_sha_init(&s); }
+    if (have) {   // the part already there goes into the hash (and the bundle's), its pages given back as they are read
+        static uint8_t b[1 << 20]; uint64_t left = (uint64_t)have, at = 0, since = 0; size_t k;
+        while (left && (k = fread(b, 1, left < sizeof b ? (size_t)left : sizeof b, fp)) > 0) {
+            ds_sha_update(&s, b, k); if (ghp) bundle_hs_more(ghp, b, k); left -= k; at += k;
+            if ((since += k) >= DS_WB_STEP) { ds_drop(c, ds_fileno(fp), (int64_t)(at - since), (int64_t)since); since = 0; }
+        }
+        if (since) ds_drop(c, ds_fileno(fp), (int64_t)(at - since), (int64_t)since);
+        if (left) { c->pr.done -= (uint64_t)have; have = 0; ds_sha_init(&s); if (ghp) bundle_hs_begin(ghp, f->size); }
         ds_fseek(fp, have, SEEK_SET);
     }
     uint64_t start = 0; int64_t total = -1;
-    ds_dl d = {fp, &s, c, (uint64_t)have, f->size, (uint64_t)have, 0, &start, part, 0};
+    ds_wb wb; ds_wb_init(&wb, c, c->wb_step ? c->wb_step : DS_WB_STEP);
+    ds_dl d = {fp, &s, c, (uint64_t)have, f->size, (uint64_t)have, 0, &start, part, 0, &wb, ghp};
     int rc = 0, http = 0;
     if ((uint64_t)have < f->size) rc = c->fetch(c->fu, f->path, (uint64_t)have, &start, &total, &http, NULL, NULL, ds_dl_sink, &d);   // (the fetch sets start before its first sink call)
     fp = d.f; if (!fp) { snprintf(c->err, sizeof c->err, "cannot write %.200s (errno %d)", part, errno); return DS_ERR_DISK; }
-    int wbad = fflush(fp) || ferror(fp); fclose(fp);
-    if (wbad) { snprintf(c->err, sizeof c->err, "cannot write %.200s (errno %d)", part, errno); return DS_ERR_DISK; }
+    int werr = fflush(fp) || ferror(fp) ? (errno ? errno : EIO) : 0;
+    int wbe = ds_wb_finish(&wb); ds_drop(c, ds_fileno(fp), 0, 0);   // (all of it on the card; the whole file out of the page cache, the part read back too)
+    ds_wbst_add(&c->wb, &wb.st); fclose(fp);
+    if (werr || wbe) { snprintf(c->err, sizeof c->err, "cannot write %.200s (errno %d)", part, werr ? werr : wbe); return DS_ERR_DISK; }
     if (rc == DS_ERR_SERVER) { snprintf(c->err, sizeof c->err, "the server answered HTTP %d for %s", http, f->path); return rc; }
     if (rc) { snprintf(c->err, sizeof c->err, "the download of %s broke off at %llu of %llu bytes", f->path, (unsigned long long)d.got, (unsigned long long)f->size); return DS_ERR_NET; }
     if (d.got != f->size) { snprintf(c->err, sizeof c->err, "the download of %s ended at %llu of %llu bytes", f->path, (unsigned long long)d.got, (unsigned long long)f->size); return DS_ERR_NET; }
     char hex[65]; ds_sha_hex(&s, hex);
     if (strcmp(hex, f->sha)) { remove(part); c->pr.done -= f->size; snprintf(c->err, sizeof c->err, "%s came with other bytes than the list says (SHA-256 %.16s, not %.16s)", f->path, hex, f->sha); return DS_ERR_DATA; }
     if (ds_rename(part, dst)) { snprintf(c->err, sizeof c->err, "cannot rename %.200s (errno %d)", part, errno); return DS_ERR_DISK; }
+    if (ghp) ds_bundle_kept(c, f, dst, bundle_hs_end(ghp));
     return 0;
 }
 
@@ -651,7 +879,7 @@ static uint64_t ds_tar_num(const uint8_t *s, size_t n, int *bad) {   // a header
 // Android 13: /data/media, which the app's own Android/data is a bind mount of): every file made waits for a checkpoint, about 13 ms, while its folder is locked. One file
 // after another Fire Emblem Engage's small files came out at about 75 a second (103,656 in 24 minutes); the checkpoints of files made in different folders at the same time
 // are merged (checkpoint_merge), and bundles, which hold the files in path order, mostly hold different folders. A file is written once at its own name (a temporary file
-// and a rename were two of those waits for no safety: nothing is synced, and a file cut short is caught by its size at the next check, while its bundle stays until every
+// and a rename were two of those waits for no safety: no file is fsync'd on Android (the write-back, ds_wb, waits for a file's data with sync_file_range, never for its folder), and a file cut short is caught by its size at the next check, while its bundle stays until every
 // one of its files is written). On the computer the test builds with -DDS_PTHREADS (Windows needs -pthread); without it, one bundle after another on the calling thread
 #if !defined(_WIN32) || defined(DS_PTHREADS)
 #include <pthread.h>
@@ -667,16 +895,21 @@ static int ds_hash_buf(const char *path, char out[65], uint8_t *b, size_t cap) {
     int bad = ferror(f); fclose(f); if (bad) return -1;
     ds_sha_hex(&s, out); return 0;
 }
-typedef struct { void (*add)(void *u, uint64_t bytes, int files); void *u; char *err; size_t cap; } ds_uout;   // where ds_untar reports its progress and its error
+// where ds_untar reports its progress, its error and its write-back (wb: once, at its end)
+typedef struct { void (*add)(void *u, uint64_t bytes, int files); void *u; char *err; size_t cap; void (*wb)(void *u, const ds_wbst *s); } ds_uout;
 
 // Bundle k's files of l that are needed (need[i], read and cleared only for bundle k's files: other threads take other bundles) out of the bundle file tar, whose SHA-256
 // was checked, each written at its own name at the list's size; buf: 1 MB of the caller's. A member the list does not put in this bundle, or one not needed, is passed over.
 // 0; DS_ERR_DATA (not such a tar: a damaged header, an entry that is not a file, an unsafe name (absolute, .., a backslash), a size other than the list's, the archive
-// ending early, or a needed file not in it); DS_ERR_DISK; the reason in o->err. *wrote: the files written
+// ending early, or a needed file not in it); DS_ERR_DISK; the reason in o->err. *wrote: the files written. They go to the card as they are written (ds_wb: each handed
+// over with a descriptor of its own, a step every DS_WB_STEP / DS_UNPACKERS bytes or DS_WB_SEGS files), all of them there before it returns, so the bundle the caller
+// deletes next is gone only once its files are on the card
 static int ds_untar(const ds_ctx *c, const ds_list *l, int k, char *need, const char *tar, int *wrote, uint8_t *buf, const ds_uout *o) {
     *wrote = 0; const char *bn = l->b[k].path;
     int64_t tsz = ds_size(tar);   // the bundle file's size: no entry may reach past it (a size field of 2**64 - 512 made the skip seek back onto the same header: a loop)
     FILE *t = tsz >= 0 ? fopen(tar, "rb") : NULL; if (!t) { snprintf(o->err, o->cap, "cannot read %s (errno %d)", bn, errno); return DS_ERR_DISK; }
+    uint64_t wstep = (c->wb_step ? c->wb_step : DS_WB_STEP) / (DS_UNPACKERS ? DS_UNPACKERS : 1); if (wstep < 65536) wstep = 65536;
+    ds_wb wb; ds_wb_init(&wb, c, wstep); int wfd = -1;
     uint64_t pos = 0;   // the bytes of the file passed so far (every entry's header, then its data padded to 512)
     int want = 0, lname = 0, rc = 0, step = 0; uint64_t bytes = 0; for (int i = 0; i < l->n; i++) want += l->f[i].bundle == k && need[i];
     uint8_t h[512]; char name[1024], dir[1100] = "", dst[1100];
@@ -716,16 +949,21 @@ static int ds_untar(const ds_ctx *c, const ds_list *l, int k, char *need, const 
             memcpy(dir, dst, dl); dir[dl] = 0;
         }
         FILE *w = fopen(dst, "wb"); if (!w) DS_TAR_DISK("cannot write %.200s (errno %d)", name, errno);
-        uint64_t left = size; int werr = 0;
+        setvbuf(w, NULL, _IONBF, 0);   // (each 1 MB straight to the file: the write-back's pieces are in it)
+        wfd = wb.on ? ds_dup(w) : -1;  // (the write-back's own descriptor: open until the file's bytes are on the card, after the FILE is closed)
+        uint64_t left = size, wo = 0; int werr = 0;
         while (left) {
             size_t n = left < (1u << 20) ? (size_t)left : (1u << 20);
-            if (fread(buf, 1, n, t) != n) { fclose(w); remove(dst); DS_TAR_BAD("%s ends inside %.200s", bn, name); }
+            if (fread(buf, 1, n, t) != n) { fclose(w); ds_wb_forget(&wb, wfd); ds_close(wfd); wfd = -1; remove(dst); DS_TAR_BAD("%s ends inside %.200s", bn, name); }
             if (!werr && fwrite(buf, 1, n, w) != n) werr = errno ? errno : -1;
-            left -= n;
+            if (!werr) ds_wb_add(&wb, wfd, (int64_t)wo, (int64_t)n);
+            wo += n; left -= n;
         }
         if (fflush(w) && !werr) werr = errno ? errno : -1;
         if (fclose(w) && !werr) werr = errno ? errno : -1;
-        if (werr) { remove(dst); DS_TAR_DISK("cannot write %.200s (errno %d)", name, werr); }
+        if (werr) { ds_wb_forget(&wb, wfd); ds_close(wfd); wfd = -1; remove(dst); DS_TAR_DISK("cannot write %.200s (errno %d)", name, werr); }
+        if (wfd >= 0) { ds_wb_give(&wb, wfd); wfd = -1; }
+        if (wb.err) DS_TAR_DISK("cannot write the files of %s (errno %d)", bn, wb.err);   // (a write-out the card failed)
         if (padded > size && ds_fseek(t, (int64_t)(padded - size), SEEK_CUR)) DS_TAR_BAD("%s cannot be read", bn);
         need[i] = 0; ++*wrote; bytes += size;
         if (++step == 64) { o->add(o->u, bytes, step); bytes = 0; step = 0; }
@@ -738,6 +976,8 @@ static int ds_untar(const ds_ctx *c, const ds_list *l, int k, char *need, const 
 #undef DS_TAR_DISK
 out:
     if (step) o->add(o->u, bytes, step);
+    { int e = ds_wb_finish(&wb); if (e && !rc) { snprintf(o->err, o->cap, "cannot write the files of %s (errno %d)", bn, e); rc = DS_ERR_DISK; } }
+    if (o->wb) o->wb(o->u, &wb.st);
     fclose(t);
     return rc;
 }
@@ -758,8 +998,10 @@ static void ds_upk_lock(ds_upk *u, int on) {
     (void)u; (void)on;
 }
 static void ds_upk_add(void *a, uint64_t bytes, int files) { ds_upk *u = a; ds_upk_lock(u, 1); u->c->pr.done += bytes; u->c->pr.file_no += files; ds_note(u->c); ds_upk_lock(u, 0); }
+static void ds_upk_wb(void *a, const ds_wbst *s) { ds_upk *u = a; ds_upk_lock(u, 1); ds_wbst_add(&u->c->wb, s); ds_upk_lock(u, 0); }
 static void *ds_unpacker(void *a) {
     ds_upk *u = a; ds_ctx *c = u->c; const ds_list *l = u->l; char p[1100], err[256], hex[65];
+    ds_lower_prio(c, 0);   // (a thread of its own: as the sync's, below the game's)
     uint8_t *buf = malloc(1 << 20);
     for (;;) {
         ds_upk_lock(u, 1);
@@ -775,7 +1017,7 @@ static void *ds_unpacker(void *a) {
             if (remove(p)) DS_LOG(c, "[RED] data: cannot delete %s (errno %d)", b->path, errno);
             ds_upk_lock(u, 1); u->bs[k] = 4; ds_upk_lock(u, 0); continue;
         }
-        ds_uout o = {ds_upk_add, u, err, sizeof err}; int n = 0;
+        ds_uout o = {ds_upk_add, u, err, sizeof err, ds_upk_wb}; int n = 0;
         int r = ds_untar(c, l, k, u->need, p, &n, buf, &o);
         if ((!r || r == DS_ERR_DATA) && remove(p)) DS_LOG(c, "[RED] data: cannot delete %s (errno %d)", b->path, errno);   // (taken out; or not what the list says, downloaded again by the next try)
         ds_upk_lock(u, 1); u->got += n; if (r && !u->rc) { u->rc = r; snprintf(u->err, sizeof u->err, "%s", err); } ds_upk_lock(u, 0);
@@ -895,7 +1137,7 @@ static int ds_apply(ds_ctx *c, const ds_list *l, const ds_list *known, const cha
                 uint64_t d0 = c->pr.done; rc = ds_get(c, &bf, p); c->pr.done = d0;
                 if (!rc && !buf && !(buf = malloc(1 << 20))) { snprintf(c->err, sizeof c->err, "out of memory"); rc = DS_ERR_DISK; }
                 if (rc) { free(buf); DS_LOG(c, "data: %s", c->err); goto out; }
-                char err[256]; ds_uout o = {ds_upk_add, &u, err, sizeof err}; int n = 0;   // (u: no threads now, its lock unused)
+                char err[256]; ds_uout o = {ds_upk_add, &u, err, sizeof err, ds_upk_wb}; int n = 0;   // (u: no threads now, its lock unused)
                 rc = ds_untar(c, l, k, need, p, &n, buf, &o); *got += n;
                 if ((!rc || rc == DS_ERR_DATA) && remove(p)) DS_LOG(c, "[RED] data: cannot delete %s (errno %d)", b->path, errno);
                 if (rc) { free(buf); snprintf(c->err, sizeof c->err, "%s", err); DS_LOG(c, "data: %s", c->err); goto out; }
@@ -931,6 +1173,15 @@ static int ds_apply(ds_ctx *c, const ds_list *l, const ds_list *known, const cha
     *got = nneed;
 out:
     free(need); free(bs);
+    if (c->wb.bytes) {   // what the write-back did (ds_wb): how long the card held the writers is how much it slowed them
+#ifdef _WIN32
+        const char *way = "?";
+#else
+        int m = __atomic_load_n(&ds_wb_g, __ATOMIC_ACQUIRE); const char *way = m == DS_WB_RANGE ? "sync_file_range" : m == DS_WB_SYNC ? DS_FSYNC_NAME : "the system's write-back";
+#endif
+        DS_LOG(c, "data: %.1f MB written to the card in %llu steps of up to %g MB (%s), %.1f s waited for it in all, the longest wait %lld ms", c->wb.bytes / 1048576.0,
+               (unsigned long long)c->wb.steps, (c->wb_step ? c->wb_step : DS_WB_STEP) / 1048576.0, way, c->wb.wait_ns / 1e9, (long long)(c->wb.wait_max_ns / 1000000));
+    }
     return rc;
 }
 
@@ -939,6 +1190,9 @@ out:
 // unpack: front_android.c runs the sync then only): DS_OFFLINE once they are, DS_ERR_LOCAL when the folder still lacks files
 static int ds_sync(ds_ctx *c) {
     memset(&c->pr, 0, sizeof c->pr); c->err[0] = 0; c->space_need = c->space_free = 0; c->unreached = 0; c->fixed = 0; c->pr.phase = DS_PH_CONNECT; ds_note(c);
+    memset(&c->wb, 0, sizeof c->wb);
+    ds_lower_prio(c, 1);   // (the caller's thread: the app's sync and check threads, its own)
+    { static int said; if (c->plain && !said) { said = 1; DS_LOG(c, "data: DM_DL_GENTLE=0: the files written as before (nothing synced or dropped from the page cache, the threads at their own priority)"); } }
     ds_list local, prev, srv; char *lraw = NULL; size_t lrn = 0; int looked = 0;
     int have_local = !ds_list_load(c, DS_LIST, &local, &lraw, &lrn), have_prev = !ds_list_load(c, DS_PREV, &prev, NULL, NULL);
     int pending = have_local && ds_pending(c, &local);   // bundles in the folder (porter install's, or an unpack that stopped): their files are taken out before the game starts

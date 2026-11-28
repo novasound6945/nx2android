@@ -5,6 +5,7 @@
 // Prints "fetch <path> <from>" for each file the server sent, then: result <R> fetched_files <n> fetched_bytes <b> space_need <B> space_free <B> [err <c->err>]
 // --notes: "note <phase> <file_no> <done> <total>" for each progress note of the check (DS_PH_CHECK); --clock-step: the sync's clock (ds_ctx.clock) moves on that many
 // ms each time it is read, so how often the check notes is the same on every computer
+// --wb-step BYTES: the write-back's step (ds_ctx.wb_step: a small one, so a test's files take many steps); --plain: the files written as before (ds_ctx.plain, DM_DL_GENTLE=0)
 // The pointer file and the APK's asset (a datasync.h with them, DS_PTR_MAX):
 // datasync_fixture --hmac <key hex> <message hex>   prints the HMAC-SHA256 in hex
 // datasync_fixture --pointer <key hex> <file>       prints "ok <root>" and "cred <cred>" on two lines (ds_pointer_open), or "bad <why>"
@@ -89,10 +90,12 @@ int main(int argc, char **argv) {
     if (argc < 4) { fprintf(stderr, "usage: datasync_fixture <server|-|none> <root> <package> [--break N] [--free N]\n"); return 2; }
     int none = !strcmp(argv[1], "none");
     const char *alias = NULL;
-    srv s = {strcmp(argv[1], "-") && !none ? argv[1] : NULL, -1, 0, 0}; uint64_t fr = 0; int use_free = 0, verify = 0, notes = 0; int64_t clk[2] = {0, 0};
+    srv s = {strcmp(argv[1], "-") && !none ? argv[1] : NULL, -1, 0, 0}; uint64_t fr = 0; int use_free = 0, verify = 0, notes = 0, plain = 0; int64_t clk[2] = {0, 0}; long long wb_step = 0;
     for (int i = 4; i < argc; i++) {
         if (!strcmp(argv[i], "--verify")) verify = 1;
         else if (!strcmp(argv[i], "--notes")) notes = 1;
+        else if (!strcmp(argv[i], "--plain")) plain = 1;
+        else if (!strcmp(argv[i], "--wb-step") && i + 1 < argc) wb_step = atoll(argv[++i]);
         else if (!strcmp(argv[i], "--alias") && i + 1 < argc) alias = argv[++i];
         else if (!strcmp(argv[i], "--clock-step") && i + 1 < argc) clk[1] = atoll(argv[++i]);
         else if (!strcmp(argv[i], "--break") && i + 1 < argc) s.brk = atoll(argv[++i]);
@@ -108,6 +111,11 @@ int main(int argc, char **argv) {
     c.alias = alias;
 #else
     (void)alias;
+#endif
+#ifdef DS_GENTLE
+    c.plain = plain; c.wb_step = (uint32_t)wb_step;
+#else
+    (void)plain; (void)wb_step;
 #endif
     if (notes) c.note = notef;
 #ifdef DS_NOTE_MS

@@ -243,6 +243,23 @@ static uint64_t free_bytes(void *u, const char *root) { (void)u; struct statvfs 
 static void bg_progress(const ds_progress *p);   // (below: the notification)
 static void sync_note(void *u, const ds_progress *p) { (void)u; pthread_mutex_lock(&S.mu); S.pr = *p; pthread_mutex_unlock(&S.mu); bg_progress(p); }
 static void sync_log(void *u, const char *m) { (void)u; LOG("%s", m); }
+// DM_DL_GENTLE=0 (an A/B of the download's write-back: datasync.h ds_ctx.plain): the files written as before. The download runs before env.txt is applied (prep_start reads
+// it after the sync), so the files folder's env.txt is read for the row here: the environment's value first (env.txt applied already: the launcher's Check the data again),
+// else the last DM_DL_GENTLE row of <root>/env.txt (a row the player added stays there across downloads: ds_env_merge), else on. A first download has no env.txt: on
+static int dl_plain(void) {
+    const char *e = getenv("DM_DL_GENTLE"); char v[16] = "";
+    if (e) snprintf(v, sizeof v, "%s", e);
+    else {
+        char p[700]; snprintf(p, sizeof p, "%s/env.txt", S.root); char *t = ds_read(p, NULL, 1 << 20);
+        for (char *s = t, *n; s && *s; s = n) {
+            n = strchr(s, '\n'); if (n) *n++ = 0;
+            char key[64]; size_t k = strlen(s); while (k && (s[k - 1] == '\r' || s[k - 1] == ' ')) s[--k] = 0;
+            if (ds_env_key(s, key, sizeof key) && !strcmp(key, "DM_DL_GENTLE")) snprintf(v, sizeof v, "%s", strchr(s, '=') + 1);
+        }
+        free(t);
+    }
+    return v[0] && !atoi(v);
+}
 
 // ---- the screen: one for the whole start (V), from onCreate (dm_start_screen_open) through the data, the shader preparation and the cloud's start, to the game's first
 // frame (dm_start_screen_close from front_android.c game_run): startscreen.c draws its picture into a canvas the window's size, shown as one texture through GLES 2.
@@ -1091,7 +1108,7 @@ static void *sync_thread(void *a) {
     int64_t t_start = now_ms(); struct stat lst; char lp[1100]; snprintf(lp, sizeof lp, "%s/%s", S.root, DS_LIST); int have_list = !stat(lp, &lst);
     if (net && ((*vm)->AttachCurrentThread(vm, &h.E, NULL) != JNI_OK || jhttp_init(&h))) LOG("[RED] data: no Java for the download: the game starts with the data the app has");
     else {
-        ds_ctx c = {.root = S.root, .package = S.package, .alias = S.alias, .fetch = net ? http_fetch : NULL, .fu = &h, .free_bytes = free_bytes, .note = sync_note, .log = sync_log};
+        ds_ctx c = {.root = S.root, .package = S.package, .alias = S.alias, .fetch = net ? http_fetch : NULL, .fu = &h, .free_bytes = free_bytes, .note = sync_note, .log = sync_log, .plain = dl_plain()};
         BE = net ? h.E : NULL; stv_rate_reset(&BP.rate);
         int delay = 2, last_net = -1;
         for (int round = 1;; round++) {
@@ -1366,7 +1383,7 @@ static void *verify_thread(void *a) {   // Check the data again: every file's SH
     if ((*vm)->AttachCurrentThread(vm, &h.E, NULL) != JNI_OK || jhttp_init(&h)) LOG("[RED] launcher: no Java for the data's check");
     else {
         pthread_mutex_lock(&S.mu); S.deadline = 0; S.netdown = 0; pthread_mutex_unlock(&S.mu);
-        ds_ctx c = {.root = S.root, .package = S.package, .alias = S.alias, .fetch = http_fetch, .fu = &h, .free_bytes = free_bytes, .note = verify_note, .log = sync_log, .verify = 1};
+        ds_ctx c = {.root = S.root, .package = S.package, .alias = S.alias, .fetch = http_fetch, .fu = &h, .free_bytes = free_bytes, .note = verify_note, .log = sync_log, .verify = 1, .plain = dl_plain()};
         int64_t t0 = now_ms(); rc = ds_sync(&c); fixed = c.fixed; snprintf(err, sizeof err, "%s", c.err);
         LOG("launcher: the data checked file by file: %s (%lld ms)", rc == DS_DONE ? "damaged files downloaded again" : rc == DS_UPTODATE ? "nothing damaged" : err, (long long)(now_ms() - t0));
         if (rc == DS_DONE || rc == DS_UPTODATE) { char p[700], t[32]; checked_path(p, sizeof p); int n = snprintf(t, sizeof t, "%lld\n", (long long)time(NULL)); if (p[0]) ds_write(p, t, (size_t)n); }
