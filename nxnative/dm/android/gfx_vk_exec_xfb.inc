@@ -403,7 +403,9 @@ static void draw_idx(const p_draw_idx *d) {
     if (d->ind && nvn_sparse_address_pool(d->ibuf, 1)) { VKRED_ONCE(98, "indexed indirect draw with a sparse index buffer has no bounded index extent: skipped"); occ_draw(0); return; }
     if (!vk_buf_at(d->ibuf, index_lookup, &ib, &io)) { VKRED_ONCE(56, "index buffer outside the memory pools"); occ_draw(0); return; }
     occ_draw(g_ok && !(dbg_draw() & 1));
-    if (!d->ind) { vkpool_t *ip = vk_pool_of(d->ibuf, 1); if (ip && d->ibuf + index_bytes > ip->hi && ip->hi < ip->end) vk_cross(3, d->ibuf, index_bytes, ip); }
+    if (!d->ind) { vkpool_t *ip = vk_pool_of(d->ibuf, 1);   // the draw's indices into the pool's next chunk: the bridge over the chunks (vk_cross)
+        if (ip && d->ibuf + index_bytes > ip->hi && ip->hi < ip->end) { uint64_t ce = ip->hi; vkpool_t *bp = d->ibuf + index_bytes <= ip->end ? vk_pool_bridge(d->ibuf, index_bytes) : NULL;
+            if (bp) { ib = bp->buf; io = d->ibuf - bp->lo + bp->boff; } vk_cross(3, d->ibuf, index_bytes, ce, bp != NULL); } }
     if (g_ubolog_key && S.sh[0] && S.sh[0]->key == g_ubolog_key && g_ubolog_n > 0) {   // DM_VK_UBO_LOG: the index data the draw reads (CPU view at replay)
         uint64_t h = 1469598103934665603ull; uint32_t mn = ~0u, mx = 0;
         for (uint32_t i = 0; i < index_count; i++) { uint8_t ix[4] = {0}; vk_ubd_read(d->ibuf + (uint64_t)i * isz, isz, ix);

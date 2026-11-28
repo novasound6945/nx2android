@@ -57,7 +57,7 @@ static void cbuf_desc(int a, const vkshader_t *s, const dmsv_bind *b, VkDescript
 void vk_shader_c1(vkshader_t *s, VkBuffer *b, VkDeviceSize *o, VkDeviceSize *n) { abort(); }
 VkBuffer vk_support_buffer(void) { abort(); }
 VkBuffer vk_zero_buffer(void) { abort(); }
-static void vk_cross(int k, uint64_t a, uint64_t n, const vkpool_t *p) { abort(); }
+static void vk_cross(int k, uint64_t a, uint64_t n, uint64_t chunk_end, int bridged) { abort(); }
 static int tex_desc_for(int st, const dmsv_bind *b, uint64_t h, VkDescriptorImageInfo *i, int storage) { abort(); }
 static VkSampler samp_for(int st, const dmsv_bind *b, uint64_t texh, int nearest) { abort(); }
 VkSampler vk_samp_by_id(int id) { abort(); }
@@ -133,6 +133,10 @@ static void indirect_dispatch(VkCommandBuffer cb, VkBuffer b, VkDeviceSize off) 
 static uint64_t g_used_bytes;
 static uint64_t pool_ns(void) { return 0; }
 static int pool_back(vkpool_t *p, uint64_t serial) { (void)p; (void)serial; abort(); }
+// ... nor a range across chunks (gfx_vk_core.c "Ranges across chunks": the bridges over them): the arguments here lie inside a chunk each
+static vkpool_t *zcb_find(uint64_t a, uint64_t e) { (void)a; (void)e; return NULL; }
+static vkpool_t *zcb_make(uint64_t a, uint64_t n) { (void)a; (void)n; abort(); }
+vkpool_t *vk_pool_bridge(uint64_t a, uint64_t n) { (void)a; (void)n; return NULL; }   // (gfx_vk_core.c: stage_set asks it for a storage range across chunks)
 // This fixture exercises ordinary pools; sparse pools are covered by the host.
 const void *nvn_sparse_address_pool(uint64_t a, uint64_t n) { return NULL; }
 uint64_t nvn_sparse_gen(void) { return 0; }

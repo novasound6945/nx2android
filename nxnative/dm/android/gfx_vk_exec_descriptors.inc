@@ -331,15 +331,19 @@ static void drv_shared(int st, int bank, VkBuffer *buf, VkDeviceSize *off, int d
 // A binding that runs past its chunk's end into the pool's next chunk (pools over ZC_CHUNK come in chunks, each its own buffer, and the replay looks a binding up by its first byte):
 // the GPU would read past the buffer, and with robustBufferAccess off it saw zeros. Found with smaller chunks in a fork: Pokemon Pokopia's per-frame constants, a 64 MB ring, crossed
 // a 16 MB chunk's end about 2.5 times a second on an AYN Thor, one frame of black objects with a white bloom halo or a model's bones collapsed each time a draw read past it (7 in 3
-// minutes at one spot, 0 with this). A constant buffer is bound from a copy of the whole range out of CPU memory (vk_ubd_read, as a deferred update's shadow); a storage or index
-// range is memory the GPU may write, so it is counted and named, not copied
+// minutes at one spot, 0 with this). Such a range is now bound through the bridge over the chunks (gfx_vk_core.c "Ranges across chunks": a sparse buffer over their own
+// memory, so GPU writes through it land in the chunks and the game's memory), looked up with the range up to the pool's end. Without one (no sparse binding, DM_VK_ZC_BRIDGE=0)
+// a constant buffer is bound from a copy of the whole range out of CPU memory (vk_ubd_read, as a deferred update's shadow); a storage or index range is memory the GPU may
+// write, so it is counted and named ([RED]), not copied
 extern uint64_t g_ubd_gen;
-static uint64_t g_cross[4];   // ranges across a chunk's end: constant buffers copied, storage buffers, vertex buffers (their bound range), index buffers (the draw's indices)
-static void vk_cross(int k, uint64_t a, uint64_t n, const vkpool_t *p) {
+static uint64_t g_cross[8];   // ranges across a chunk's end by kind: constant buffers, storage buffers, vertex buffers (their bound range), index buffers (the draw's indices); [4 + k] through a bridge
+static void vk_cross(int k, uint64_t a, uint64_t n, uint64_t chunk_end, int bridged) {
     // vertex buffers: the stream's bound range, which a draw may read only part of (Pokopia, 16 MB chunks: 32,768 such bindings in 3 minutes of ~1 MB ranges, no wrong frame)
-    static const char *const what[4] = {"constant buffer ranges (bound from a copy)", "storage buffer ranges", "vertex buffer bound ranges (a draw may read less)", "index ranges"};
-    uint64_t c = ++g_cross[k]; if (!(c & (c - 1))) VKLOG("%s%llu %s across a memory pool chunk's end (this one %#llx +%#llx, the chunk ends at %#llx)", k == 1 || k == 3 ? "[RED] " : "", (unsigned long long)c, what[k],
-                                                           (unsigned long long)a, (unsigned long long)n, (unsigned long long)p->hi);
+    static const char *const what[4] = {"constant buffer ranges", "storage buffer ranges", "vertex buffer bound ranges (a draw may read less)", "index ranges"};
+    static const char *const alone[4] = {" (bound from a copy)", " (bound to the first chunk: read past its end)", " (bound to the first chunk)", " (bound to the first chunk: read past its end)"};
+    uint64_t c = ++g_cross[bridged ? 4 + k : k];
+    if (!(c & (c - 1))) VKLOG("%s%llu %s across a memory pool chunk's end%s (this one %#llx +%#llx, the chunk ends at %#llx)", !bridged && (k == 1 || k == 3) ? "[RED] " : "", (unsigned long long)c, what[k],
+                              bridged ? ", bound through the bridge over the chunks" : alone[k], (unsigned long long)a, (unsigned long long)n, (unsigned long long)chunk_end);
 }
 // a constant buffer binding's descriptor (stage_set, set_memo_get): its pool's buffer from the alignment boundary below it, or the shadow of the deferred updates over it
 extern uint64_t g_cbpath[3];
@@ -380,11 +384,15 @@ static void cbuf_desc(int st, const vkshader_t *s, const dmsv_bind *b, VkDescrip
         if (g_ubolog_key && s->key == g_ubolog_key && g_ubolog_n > 0) { g_ubolog_n--; VKLOG("ubo: present %llu pass %d stage %d c%d %#llx +%llu: in no memory pool, zeros bound", (unsigned long long)g_tex_frame, g_sub_pass - 1, st, b->reg, (unsigned long long)(u ? u->addr : 0), (unsigned long long)(u ? u->size : 0)); }
         *bi = (VkDescriptorBufferInfo){vk_zero_buffer(), 0, 65536}; return; }
     buf = p->buf; off = u->addr - p->lo;
+    if (off + n > p->hi - p->lo && p->hi < p->end) {   // into the pool's next chunk (vk_cross): the bridge over the chunks, up to the pool's end
+        uint64_t m = u->addr + n <= p->end ? n : p->end - u->addr, ce = p->hi; vkpool_t *bp = vk_pool_bridge(u->addr, m);
+        if (bp) { vk_cross(0, u->addr, m, ce, 1); p = bp; buf = p->buf; off = u->addr - p->lo; n = m; }
+    }
     if (off + n > p->hi - p->lo) {
-        if (p->hi < p->end && u->addr + n <= p->end) {   // into the pool's next chunk (vk_cross): the whole range from CPU memory, one copy per submission
+        if (p->hi < p->end && u->addr + n <= p->end) {   // no bridge: the whole range from CPU memory, one copy per submission
             static struct { uint64_t a, n, ep, gen; VkBuffer b; VkDeviceSize o; } cc[16]; unsigned k = (unsigned)(u->addr >> 8) % 16;
             if (cc[k].a != u->addr || cc[k].n != n || cc[k].ep != g_set_epoch || cc[k].gen != g_ubd_gen) {
-                uint8_t *d = vk_scratch(n, V.props.limits.minUniformBufferOffsetAlignment, &buf, &off); vk_ubd_read(u->addr, n, d); vk_cross(0, u->addr, n, p);
+                uint8_t *d = vk_scratch(n, V.props.limits.minUniformBufferOffsetAlignment, &buf, &off); vk_ubd_read(u->addr, n, d); vk_cross(0, u->addr, n, p->hi, 0);
                 cc[k].a = u->addr; cc[k].n = n; cc[k].ep = g_set_epoch; cc[k].gen = g_ubd_gen; cc[k].b = buf; cc[k].o = off;
             } else { buf = cc[k].b; off = cc[k].o; }
             ubo_log(s, st, b->reg, u->addr, n); *bi = (VkDescriptorBufferInfo){buf, off, n}; g_cbpath[1]++; return;
@@ -614,7 +622,12 @@ static VkDescriptorSet stage_set(int st, vkshader_t *s, uint32_t *dofs, VkDescri
             else if (b->kind == RK_SBUF_UBO) { a = (uint64_t)ubo_word(st, b->reg, b->off) | (uint64_t)ubo_word(st, b->reg, b->off + 4) << 32; }
             uint64_t guest_a = a, physical = 0; vkpool_t *p = a ? vk_pool_of(a, 1) : NULL;
             if (!p && a && n && nvn_sparse_address_translate(a, n, &physical)) { p = vk_pool_of(physical, n); if (p) a = physical; }
-            if (p) { buf = p->buf; off = a - p->lo; if (n && off + n > p->hi - p->lo && p->hi < p->end) vk_cross(1, a, n, p); if (!n || off + n > p->hi - p->lo) n = p->hi - p->lo - off;
+            if (p) { buf = p->buf; off = a - p->lo;
+                if (n && off + n > p->hi - p->lo && p->hi < p->end) {   // into the pool's next chunk: the bridge over the chunks, up to the pool's end (vk_cross)
+                    uint64_t m = a + n <= p->end ? n : p->end - a, ce = p->hi; vkpool_t *bp = vk_pool_bridge(a, m);
+                    if (bp) { p = bp; buf = p->buf; off = a - p->lo; n = m; }
+                    vk_cross(1, a, m, ce, bp != NULL); }
+                if (!n || off + n > p->hi - p->lo) n = p->hi - p->lo - off;
                 // bound from the 256-byte boundary below it, the boundary the translator offsets every access from (shader_vk.py SB_ALIGN; a multiple of any device's minimum alignment)
                 const VkDeviceSize al = SB_ALIGN; if (V.props.limits.minStorageBufferOffsetAlignment > al) VKRED_ONCE(41, "storage buffer alignment %llu above %llu", (unsigned long long)V.props.limits.minStorageBufferOffsetAlignment, (unsigned long long)al);
                 bi[nw] = (VkDescriptorBufferInfo){buf, p->boff + off - off % al, n + off % al};

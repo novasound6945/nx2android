@@ -1336,6 +1336,10 @@ VkBufferView vk_tbuf_view_f(const tex_t *t, int storage, int as_float) {
         if (t->mem) VKRED_ONCE(16, "buffer texture not in a pool (format %#x, %u elements)", t->d.format, t->d.width);
         return vk_dummy_tbuf(storage);
     }
+    // its texels into the pool's next chunk: keyed by the bridge over the chunks (gfx_vk_core.c "Ranges across chunks"), whose buffer vk_buf_at gives the view below, and whose
+    // views go with it (vk_tbuf_drop_pool of its serial). Looked up before the cache's lock is taken: making a bridge may give chunks their buffer and waits for its bind
+    { const vkfmt_t *f = vk_fmt(t->d.format); uint64_t n = f && f->bpb ? (uint64_t)t->d.width * f->bpb : 0;
+      if (n && addr + n > pl->hi && pl->hi < pl->end && addr + n <= pl->end) { vkpool_t *bp = vk_pool_bridge(addr, n); if (bp) pl = bp; } }
     tbkey k = {addr, pl->serial, (uint32_t)t->d.format | (as_float && vk_tbuf_float(t) ? 0x80000000u : 0), t->d.width};   // (the float view of integer texels is another view)
     pthread_mutex_lock(&g_tbuf_mu);
     VkBufferView v = nvn_hm_get(&g_tbuf_cache, &k);

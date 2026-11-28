@@ -32,6 +32,7 @@ vkdev_t V;
 char g_vk_driver[32] = "VULKAN";   // (gfx_vk.h)
 #include "gfx_vk_pipeline_cache.inc"
 pthread_mutex_t g_vk_queue_mu = PTHREAD_MUTEX_INITIALIZER;   // VkQueue access is externally synchronized: submissions and presents
+static int g_zcb_dev;   // vk_init: sparseBinding is on (en = ff.features) and the queue binds sparse memory: the memory pools' chunk bridges can be made (zcb_ready)
 
 // DM_VK_MEM_DIAG=1 at startup: observe copied-pool costs without changing memory protection or rendering.
 static int mem_diag_on(void) {
@@ -373,6 +374,7 @@ void vk_init(void) {
     V.has_dtiming = has_ext(ex, ne, "VK_GOOGLE_display_timing");   // frame pacing on the display (gfx_vk_present.c pace_*)
     V.has_bc = ff.features.textureCompressionBC; V.has_astc = ff.features.textureCompressionASTC_LDR; V.has_gs = ff.features.geometryShader;
     V.has_oq_precise = ff.features.occlusionQueryPrecise;   // (enabled with the rest: en = ff.features)
+    g_zcb_dev = ff.features.sparseBinding && (qp[V.qf].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT);   // (enabled with the rest) ranges across pool chunks (zcb_ready)
     V.has_nu_img = v12 && f12.shaderSampledImageArrayNonUniformIndexing;   // (enabled below with the rest of f12)
     V.has_hqr = v12 ? f12.hostQueryReset : featx(xf, nxf, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES)[0];   // (checked against the entry point below)
     V.has_gs_pointsize = ff.features.shaderTessellationAndGeometryPointSize;
@@ -487,6 +489,13 @@ const void *vk_sg_pin(VkShaderStageFlagBits stage, const uint32_t *local) {
 static vkpool_t g_pool[MAXPOOL]; static int g_npool;
 static pthread_rwlock_t g_pool_mu = PTHREAD_RWLOCK_INITIALIZER;
 static uint32_t g_pool_gen;   // bumped under the write lock when a pool is added or removed: vk_pool_of's per-thread cache holds while it is unchanged
+static uint64_t g_pool_serial;   // the last vkpool_t.serial given (pool_add_one, zcb_new; under the write lock)
+// The chunk bridges (see "Ranges across chunks"): sparse buffers over the chunks of one pool that a range spans, apart from g_pool, so that every scan of the pool table
+// (removal, remaps, pools inside pools, the copied pools' sync) sees chunks only; pool_find looks here only for a range no chunk holds. Changed under the write lock.
+// A slot is in use while g_zcb_live says so; a slot that leaves keeps its fields (a pointer the replay was given still names that buffer, freed once the GPU is past
+// the open submission) and is taken again only after the others (g_zcb_next)
+enum { ZCB_MAX = 256, ZCB_SPAN = 64 };   // bridges live at most; chunks one bridge spans at most
+static vkpool_t g_zcb[ZCB_MAX]; static uint8_t g_zcb_live[ZCB_MAX]; static int g_nzcb, g_zcb_next;   // g_nzcb: one past the last slot in use
 // g_pool's indices by lo, remade under the write lock whenever a pool is added or removed: vk_pool_of searches it. A linear scan of g_pool behind the per-thread
 // cache was 18% of the profiler's samples of Super Mario Bros. Wonder's replay in its first level (a draw looks up more pools than the cache holds); with the
 // search its world map's replay took 4.2 ms a frame instead of 4.6-4.9
@@ -888,7 +897,8 @@ static void pool_copy_back(vkpool_t *p) {
 }
 // Pools over ZC_CHUNK are made of chunks of at most that size, each a pool entry with an AHardwareBuffer of its own: the Adreno 830's gralloc allocator service
 // (vendor.qti.hardware.display.allocator-service, snapalloc) aborts on a BLOB of 812 MB ("ubsan: mul-overflow" in SnapConstraintManager::AlignmentToAlignedConstraints),
-// and the whole Android UI restarts with it; 400 MB ones work (13 Sentinels: Aegis Rim's 0x32c00000-byte pool). A range across two chunks has no buffer (vk_pool_of)
+// and the whole Android UI restarts with it; 400 MB ones work (13 Sentinels: Aegis Rim's 0x32c00000-byte pool). A range across chunks is bound through a sparse buffer
+// over them (see "Ranges across chunks")
 #define ZC_CHUNK 0x10000000ull
 // A gralloc may refuse a BLOB of exactly ZC_CHUNK bytes: an OPPO Pad on Android 15 answers AHardwareBuffer_allocate with 3 (bad value) for 256 MB, so every 256 MB pool
 // fell back to the copied path (768 MB of GPU copies before each submission, 2 fps). The chunk is therefore probed once, before the first pool: ZC_CHUNK if this gralloc
@@ -1026,6 +1036,8 @@ static void pool_add_one(const void *mem, uint64_t size, uint64_t base, uint64_t
         near |= __atomic_load_n(&g_pool[j].lazy, __ATOMIC_ACQUIRE) == 1 ? 3 : 1;
         if (g_pool[j].end - g_pool[j].base > end - base) __atomic_store_n(&g_pool[j].has_inner, 1, __ATOMIC_RELEASE);   // the new pool lies inside it (pool_find's caches)
     }
+    for (int j = 0; j < g_nzcb; j++)   // and a bridge over that pool's chunks, as they are (zcb_new reads its chunks' flags under the write lock: one of the two sees it)
+        if (g_zcb_live[j] && g_zcb[j].base != base && g_zcb[j].lo < p->hi && g_zcb[j].hi > p->lo && g_zcb[j].end - g_zcb[j].base > end - base) __atomic_store_n(&g_zcb[j].has_inner, 1, __ATOMIC_RELEASE);
     pthread_rwlock_unlock(&g_pool_mu);
     if (near && lazy) { lazy = 0; static int said; if (said++ < 8) VKLOG("memory pool %p +%#llx overlaps another pool: zero-copy now, not lazy", mem, (unsigned long long)size); }
     if (near & 2) pthread_mutex_lock(&g_lazy_mu);
@@ -1050,7 +1062,7 @@ static void pool_add_one(const void *mem, uint64_t size, uint64_t base, uint64_t
     pthread_rwlock_wrlock(&g_pool_mu);
     __atomic_fetch_add(&g_pool_live[pool_live_kind(p)], size, __ATOMIC_RELAXED);   // (before it is in the table, so pool_back never takes off bytes not yet added)
     if (g_npool == MAXPOOL) { pthread_rwlock_unlock(&g_pool_mu); die("[vk] too many memory pools"); }
-    { static uint64_t ser; p->serial = ++ser; }
+    p->serial = ++g_pool_serial;
     g_pool[g_npool] = q; pool_ord_insert(g_npool++); __atomic_fetch_add(&g_pool_gen, 1, __ATOMIC_RELEASE);
     int np = g_npool;
     pthread_rwlock_unlock(&g_pool_mu);
@@ -1123,12 +1135,189 @@ static int pool_back(vkpool_t *p, uint64_t serial) {
     }
     return rc;
 }
+// Ranges across chunks. A pool over the chunk size comes in chunks (ZC_CHUNK), each an AHardwareBuffer of its own whose dma-buf is mapped over that part of the game's
+// memory and imported as a VkDeviceMemory of its own (pool_zero_copy): two chunks are two memory objects, other pages at other GPU addresses. A buffer bound with
+// vkBindBufferMemory lies in one memory object, so a range from one chunk into the next had no buffer: looked up by its first byte it was bound to the first chunk's
+// buffer and the GPU read past that buffer's end (robustBufferAccess off: zeros, writes lost), looked up whole it had none. Romance of the Three Kingdoms XIV on a
+// Retroid Pocket 6 (Adreno 740, Turnip) with 32 MB chunks: a 4 MB range its campaign map reads every frame (0x7979017900 +0x400000, in a 330 MB pool at 0x797531f000)
+// had no buffer 65,536+ times and the markers drawn from it were plain white; with 128 MB chunks a storage range (0x7984fd8660 +0x3e0800) still ran past the chunk end
+// at 0x798531f000. A chunk's buffer made longer than its chunk would not reach the next chunk's memory: past its end it would lie on its own hardware buffer's spare
+// pages, while the game's pages there are the next buffer's (reads stale, writes lost); VK_EXT_external_memory_host, which imports overlapping host ranges, is offered
+// by neither Turnip nor Qualcomm's driver. Sparse binding is Vulkan's one way to put several memory objects behind one buffer: a bridge is a sparse buffer over the
+// chunks such a range spans, each chunk's own memory bound at its place (vkQueueBindSparse, its fence waited for before the bridge is handed out). Its pages are the
+// chunks', so what the GPU writes through it is in the chunks' buffers and the game's memory as for a range inside one chunk; it holds no memory of its own (GPU
+// address space only, sparseAddressSpaceSize).
+// - made at the first lookup that needs it (pool_find with back), the chunks it spans given their buffer first where they are lazy (pool_back, as a lookup inside
+//   each would): no chunk the range does not reach is backed
+// - pool_find answers from it only a range that fits no chunk; it is cached as a pool is (it always has its buffer) and has has_inner when one of its chunks has it
+//   (pool_add_one marks it as it marks them), so a bridge over a pool with pools inside is never answered from the caches either (Fire Emblem: Three Houses)
+// - two live bridges never share a chunk: memory bound at two places of sparse resources is consistent only with sparseResidencyAliased. A span that meets a live
+//   bridge of its pool takes it over: one bridge over both; the old one is retired (no longer answered, its buffer kept until its pool goes, as commands recorded
+//   with it may not have run, and freeing it here could take the texel buffer views' lock its caller holds: vk_tbuf_view_f)
+// - made with g_lazy_mu held, so no chunk is removed or backed meanwhile; dropped with its pool (mtl_pool_del, under the locks of each chunk's removal, before that
+//   chunk's memory goes)
+// Without sparse binding (on the queue, or for hardware buffer memory: vkGetPhysicalDeviceExternalBufferProperties) the ranges are handled as before: a constant buffer
+// from a copy, the others bound to their first chunk and counted ([RED]). DM_VK_ZC_BRIDGE=0 (start-up): no bridges, as before
+static PFN_vkQueueBindSparse g_zcb_qbs;   // (zcb_ready)
+static int g_zcb_state;   // 0: not checked yet; 1: bridges are made; -1: none (from then on)
+static uint64_t g_zcb_va, g_zcb_n, g_zcb_over, g_zcb_backed;   // (under g_lazy_mu) the address space of the bridges in the table; bridges made, bridges taken over, chunks given their buffer for one
+static void zcb_off(const char *why, int red) {   // (under g_lazy_mu)
+    __atomic_store_n(&g_zcb_state, -1, __ATOMIC_RELEASE);
+    LOG("%s[vk] ranges across memory pool chunks get no bridge buffer (%s): a constant buffer is bound from a copy, the others stop at their first chunk's end", red ? "[RED] " : "", why);
+}
+static int zcb_ready(void) {   // under g_lazy_mu: checked once, at the first range across chunks. 1: bridges can be made
+    if (g_zcb_state) return g_zcb_state > 0;
+    const char *e = getenv("DM_VK_ZC_BRIDGE");
+    if (e && *e && !atoi(e)) { zcb_off("DM_VK_ZC_BRIDGE=0", 0); return 0; }
+    if (!g_zcb_dev) { zcb_off("the device has no sparse binding, or its queue does not bind sparse memory", 1); return 0; }
+    if (!(g_zcb_qbs = (PFN_vkQueueBindSparse)vkGetDeviceProcAddr(V.dev, "vkQueueBindSparse"))) { zcb_off("vkQueueBindSparse did not load", 1); return 0; }
+    PFN_vkGetPhysicalDeviceExternalBufferProperties q = (PFN_vkGetPhysicalDeviceExternalBufferProperties)p_vkGetInstanceProcAddr(V.inst, "vkGetPhysicalDeviceExternalBufferProperties");
+    if (!q) q = (PFN_vkGetPhysicalDeviceExternalBufferProperties)p_vkGetInstanceProcAddr(V.inst, "vkGetPhysicalDeviceExternalBufferPropertiesKHR");
+    if (!q) { zcb_off("vkGetPhysicalDeviceExternalBufferProperties did not load", 1); return 0; }
+    // the chunks' memory was imported from hardware buffers, so the bridge is made for that handle type (VUID-VkSparseMemoryBind-memory-02731), with the sparse flag
+    VkPhysicalDeviceExternalBufferInfo bi = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO, NULL, VK_BUFFER_CREATE_SPARSE_BINDING_BIT, POOL_USAGE, VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID};
+    VkExternalBufferProperties ep = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES}; q(V.pd, &bi, &ep);
+    if (!(ep.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) ||
+        !(ep.externalMemoryProperties.compatibleHandleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID)) { zcb_off("the driver binds no hardware buffer memory to a sparse buffer", 1); return 0; }
+    __atomic_store_n(&g_zcb_state, 1, __ATOMIC_RELEASE);
+    VKLOG("ranges across memory pool chunks are bound through sparse buffers over the chunks (DM_VK_ZC_BRIDGE; sparse address space %.1f GB)", V.props.limits.sparseAddressSpaceSize / 1073741824.0);
+    return 1;
+}
+static vkpool_t *zcb_find(uint64_t addr, uint64_t e) {   // the live bridge that holds [addr, e), NULL if none (under the read lock)
+    for (int j = 0; j < g_nzcb; j++) if (g_zcb_live[j] == 1 && g_zcb[j].lo <= addr && e <= g_zcb[j].hi) return &g_zcb[j];
+    return NULL;
+}
+typedef struct { vkpool_t *p; VkDeviceMemory mem; uint64_t moff, lo, size; AHardwareBuffer *ahb; } zcbch_t;   // a chunk a bridge binds: its memory and offset (a slab's, at the slot), its hardware buffer (the memory's type and size)
+// The chunks of one game pool that [addr, e) spans, with the live bridges of that pool it meets and the chunks they span, in order (under the read lock, g_lazy_mu held).
+// → 0: all have their buffer (ch[0..*n); old[0..*nold): the bridges taken over); 1: *lp (serial *ls) is lazy, still without its buffer; -1: no bridge (a chunk
+// missing, copied, or whose buffer could not be made or is not tried again yet; more than ZCB_SPAN chunks)
+static int zcb_span(uint64_t addr, uint64_t e, zcbch_t *ch, int *n, int *old, int *nold, vkpool_t **lp, uint64_t *ls) {
+    vkpool_t *f = NULL; *n = *nold = 0;
+    for (int i = 0; i < g_npool && !f; i++) { vkpool_t *q = &g_pool[i]; if (q->lo <= addr && addr < q->hi && q->hi < e && e <= q->end) f = q; }
+    if (!f) return -1;
+    uint64_t base = f->base, end = f->end, lo = f->lo, hi = e;
+    for (int again = 1; again; ) {   // the bridges it meets widen it, and the ones those meet
+        again = 0; *nold = 0;
+        for (int j = 0; j < g_nzcb; j++) { const vkpool_t *b = &g_zcb[j];
+            if (g_zcb_live[j] != 1 || b->base != base || b->end != end || b->hi <= lo || b->lo >= hi) continue;
+            if (b->lo < lo) { lo = b->lo; again = 1; }
+            if (b->hi > hi) { hi = b->hi; again = 1; }
+            old[(*nold)++] = j; }
+    }
+    for (uint64_t a = lo; a < hi; ) {
+        vkpool_t *c = NULL;
+        for (int i = 0; i < g_npool && !c; i++) if (g_pool[i].base == base && g_pool[i].end == end && g_pool[i].lo == a) c = &g_pool[i];
+        if (!c || *n == ZCB_SPAN) return -1;
+        int lz = __atomic_load_n(&c->lazy, __ATOMIC_ACQUIRE);
+        if (lz == 2 || (lz == 1 && c->lazy_at && pool_ns() < c->lazy_at) || (!lz && (!c->zero_copy || !c->buf))) return -1;
+        if (lz) { *lp = c; *ls = c->serial; return 1; }
+        slab_t *s = c->slab; ch[(*n)++] = (zcbch_t){c, s ? s->mem : c->mem, c->boff, c->lo, c->hi - c->lo, s ? s->ahb : (AHardwareBuffer *)c->ahb};
+        a = c->hi;
+    }
+    return 0;
+}
+// The bridge over ch[0..n) made, bound and put in the table, the bridges old[0..nold) retired (g_lazy_mu held; nb: chunks given their buffer for it). NULL: not made
+static vkpool_t *zcb_new(const zcbch_t *ch, int n, const int *old, int nold, int nb, uint64_t addr, uint64_t len) {
+    uint64_t lo = ch[0].lo, hi = ch[n - 1].lo + ch[n - 1].size, size = hi - lo; const char *why = NULL; VkResult r = VK_SUCCESS;
+    VkBuffer b = VK_NULL_HANDLE; VkFence f = VK_NULL_HANDLE; VkSparseMemoryBind mb[ZCB_SPAN];
+    if (V.props.limits.sparseAddressSpaceSize < g_zcb_va + size) why = "the sparse address space is used up";
+    else {
+        VkExternalMemoryBufferCreateInfo eb = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID};
+        VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &eb, .flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT, .size = size, .usage = POOL_USAGE, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+        if ((r = vkCreateBuffer(V.dev, &bi, NULL, &b))) { b = VK_NULL_HANDLE; why = "vkCreateBuffer"; }
+    }
+    if (!why) {   // each chunk's memory at its offset: a multiple of the sparse block size (the buffer's alignment), as are the sizes but the last, which runs to the buffer's end
+        VkMemoryRequirements req; vkGetBufferMemoryRequirements(V.dev, b, &req); uint64_t al = req.alignment ? req.alignment : 1;
+        for (int i = 0; i < n && !why; i++) {
+            VkAndroidHardwareBufferPropertiesANDROID ap = {.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID}; uint32_t type;
+            uint64_t ro = ch[i].lo - lo, sz = i == n - 1 ? req.size - ro : ch[i].size;
+            if (!ch[i].ahb || (r = vkGetAndroidHardwareBufferPropertiesANDROID(V.dev, ch[i].ahb, &ap))) why = "a chunk's hardware buffer";
+            else if ((type = vk_mem_type(ap.memoryTypeBits, 0, 0)) == UINT32_MAX || !(req.memoryTypeBits >> type & 1)) why = "a memory type the sparse buffer does not take";   // (the type its memory was imported with: pool_zero_copy, slab_new)
+            else if (ro % al || ch[i].moff % al || (i < n - 1 && sz % al) || req.size < ro + ch[i].size || ch[i].moff + sz > ap.allocationSize) why = "a chunk off the sparse block size";
+            else mb[i] = (VkSparseMemoryBind){ro, sz, ch[i].mem, ch[i].moff, 0};
+        }
+    }
+    if (!why) { VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}; if ((r = vkCreateFence(V.dev, &fi, NULL, &f))) { f = VK_NULL_HANDLE; why = "vkCreateFence"; } }
+    if (!why) {   // a queue operation, not ordered with the submissions: the bridge is handed out only once it is done (new address space: nothing in flight uses it)
+        VkSparseBufferMemoryBindInfo bb = {b, (uint32_t)n, mb};
+        VkBindSparseInfo si = {VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, NULL, 0, NULL, 1, &bb, 0, NULL, 0, NULL, 0, NULL};
+        pthread_mutex_lock(&g_vk_queue_mu); r = g_zcb_qbs(V.q, 1, &si, f); pthread_mutex_unlock(&g_vk_queue_mu);
+        if (r == VK_ERROR_DEVICE_LOST) vk_device_lost("vkQueueBindSparse", r);
+        if (r) why = "vkQueueBindSparse";
+        else if ((r = vkWaitForFences(V.dev, 1, &f, VK_TRUE, 5000000000ull))) {
+            if (r == VK_ERROR_DEVICE_LOST) vk_device_lost("vkWaitForFences (a sparse bind)", r);
+            zcb_off("a sparse bind not done in 5 s", 1); return NULL;   // (the buffer and the fence stay: the bind may still run)
+        }
+    }
+    if (f) vkDestroyFence(V.dev, f, NULL);
+    vkpool_t *z = NULL;
+    if (!why) {
+        pthread_rwlock_wrlock(&g_pool_mu);
+        int s = -1; for (int k = 0; k < ZCB_MAX && s < 0; k++) { int j = (g_zcb_next + k) % ZCB_MAX; if (!g_zcb_live[j]) s = j; }   // the next free slot after the last taken
+        if (s >= 0) {
+            z = &g_zcb[s]; memset(z, 0, sizeof *z); g_zcb_live[s] = 1; g_zcb_next = s + 1; if (s >= g_nzcb) g_nzcb = s + 1;
+            z->lo = lo; z->hi = hi; z->buf = b; z->zero_copy = 1; z->base = ch[0].p->base; z->end = ch[0].p->end; z->flags = ch[0].p->flags; z->used = 1; z->serial = ++g_pool_serial;
+            for (int i = 0; i < n; i++) if (__atomic_load_n(&ch[i].p->has_inner, __ATOMIC_ACQUIRE)) z->has_inner = 1;   // (pool_add_one marks the bridges from now on)
+            for (int k = 0; k < nold; k++) g_zcb_live[old[k]] = 2;   // taken over: kept with their pool (zcb_take), no longer answered
+            g_zcb_va += size; g_zcb_n++; g_zcb_over += (uint64_t)nold; g_zcb_backed += (uint64_t)nb;
+            __atomic_fetch_add(&g_pool_gen, 1, __ATOMIC_RELEASE);   // (a descriptor set memo built with a zero buffer for such a range is made again: set_memo_get keys on vk_pool_gen)
+        } else why = "the bridge table is full";
+        pthread_rwlock_unlock(&g_pool_mu);
+    }
+    if (why) {
+        if (b) vkDestroyBuffer(V.dev, b, NULL);   // (never used: bound and waited for, or not bound)
+        static uint64_t k; if (++k <= 8 || !(k & (k - 1))) LOG("[RED] [vk] memory pool chunks %#llx +%#llx: no bridge buffer for a range %#llx +%#llx (%s, %d; %llu so far)", (unsigned long long)lo,
+                                                            (unsigned long long)size, (unsigned long long)addr, (unsigned long long)len, why, r, (unsigned long long)k);
+        return NULL;
+    }
+    uint64_t k = g_zcb_n; int live = 0; for (int j = 0; j < g_nzcb; j++) live += g_zcb_live[j] == 1;
+    if (k <= 16 || !(k & (k - 1))) VKLOG("memory pool %#llx +%#llx: chunks %#llx +%#llx (%d) bound as one sparse buffer for a range %#llx +%#llx (%d of them given their buffer for it, %d bridges taken over); "
+                                         "%llu bridges made, %llu taken over, %llu chunks given their buffer for one; %d live, %.1f MB of address space", (unsigned long long)z->base, (unsigned long long)(z->end - z->base),
+                                         (unsigned long long)lo, (unsigned long long)size, n, (unsigned long long)addr, (unsigned long long)len, nb, nold, (unsigned long long)k, (unsigned long long)g_zcb_over,
+                                         (unsigned long long)g_zcb_backed, live, g_zcb_va / 1048576.0);
+    return z;
+}
+// A range across chunks of one pool that no live bridge holds yet (pool_find with back): its chunks given their buffer one by one where lazy, then the bridge
+static vkpool_t *zcb_make(uint64_t addr, uint64_t len) {
+    if (__atomic_load_n(&g_zcb_state, __ATOMIC_ACQUIRE) < 0) return NULL;
+    int nb = 0;
+    for (int round = 0; round <= ZCB_SPAN + 1; round++) {
+        zcbch_t ch[ZCB_SPAN]; int old[ZCB_MAX], n = 0, nold = 0, st = -1; vkpool_t *lp = NULL, *z = NULL; uint64_t ls = 0;
+        pthread_mutex_lock(&g_lazy_mu);
+        if (zcb_ready()) {
+            pthread_rwlock_rdlock(&g_pool_mu);
+            if (!(z = zcb_find(addr, addr + len))) st = zcb_span(addr, addr + len, ch, &n, old, &nold, &lp, &ls);   // (another thread may have made it meanwhile)
+            pthread_rwlock_unlock(&g_pool_mu);
+            if (!st) z = zcb_new(ch, n, old, nold, nb, addr, len);
+        }
+        pthread_mutex_unlock(&g_lazy_mu);
+        if (st != 1) return z;
+        int bk = pool_back(lp, ls);   // (0: backed; 1: that entry holds another pool now; -1: no buffer for it, for now)
+        if (bk < 0) return NULL;
+        nb += !bk;
+    }
+    return NULL;
+}
+// The bridges of the pool at base leave the table (mtl_pool_del, with g_lazy_mu and the write lock held): their buffers and serials into b, s. → how many
+static int zcb_take(uint64_t base, VkBuffer *b, uint64_t *s) {
+    int n = 0;
+    for (int j = 0; j < g_nzcb; j++) if (g_zcb_live[j] && g_zcb[j].base == base) { g_zcb_live[j] = 0; g_zcb_va -= g_zcb[j].hi - g_zcb[j].lo; b[n] = g_zcb[j].buf; s[n++] = g_zcb[j].serial; }
+    while (g_nzcb && !g_zcb_live[g_nzcb - 1]) g_nzcb--;
+    if (n) __atomic_fetch_add(&g_pool_gen, 1, __ATOMIC_RELEASE);
+    return n;
+}
+static void zcb_free(const VkBuffer *b, const uint64_t *s, int n) {   // (no lock held) their texel buffer views, then their buffers, once the GPU is past the open submission
+    void vk_tbuf_drop_pool(uint64_t);
+    for (int i = 0; i < n; i++) { vk_tbuf_drop_pool(s[i]); vk_defer_free_buffer(b[i], VK_NULL_HANDLE); }
+}
 void mtl_pool_del(const void *mem) {
     if (pool_log_on()) VKLOG("memory pool %p finalized (present %llu)", mem, (unsigned long long)mtl_last_fence());
     for (;;) {   // every chunk of the pool
         pthread_mutex_lock(&g_lazy_mu); pthread_mutex_lock(&g_nest_mu); pthread_rwlock_wrlock(&g_pool_mu);   // (lock order: g_lazy_mu, g_nest_mu, g_pool_mu)
         int i = 0; while (i < g_npool && g_pool[i].base != (uint64_t)(uintptr_t)mem) i++;
-        if (i == g_npool) { pthread_rwlock_unlock(&g_pool_mu); pthread_mutex_unlock(&g_nest_mu); pthread_mutex_unlock(&g_lazy_mu); return; }
+        // its bridges first, at each step: one made between two steps over the chunks still there leaves at the next (zcb_make holds g_lazy_mu, so not during one)
+        VkBuffer zb[ZCB_MAX]; uint64_t zs[ZCB_MAX]; int nz = zcb_take((uint64_t)(uintptr_t)mem, zb, zs);
+        if (i == g_npool) { pthread_rwlock_unlock(&g_pool_mu); pthread_mutex_unlock(&g_nest_mu); pthread_mutex_unlock(&g_lazy_mu); zcb_free(zb, zs, nz); return; }
         vkpool_t p = g_pool[i]; g_pool[i] = g_pool[--g_npool]; pool_ord_remove(i); __atomic_fetch_add(&g_pool_gen, 1, __ATOMIC_RELEASE);
         __atomic_fetch_sub(&g_pool_live[pool_live_kind(&p)], p.hi - p.lo, __ATOMIC_RELAXED);
         int inner = 0, inlazy = 0;   // its pages go back to the pool around it, as one step against that pool's remap, and against pool_back when that pool is lazy, still without its buffer
@@ -1141,6 +1330,7 @@ void mtl_pool_del(const void *mem) {
         if (inner) pthread_mutex_unlock(&g_nest_mu);
         if (inlazy) pthread_mutex_unlock(&g_lazy_mu);
         free(p.baseline);
+        zcb_free(zb, zs, nz);   // (the bridges' views and buffers before the memory they are bound to goes or is kept)
         { void vk_tbuf_drop_pool(uint64_t); vk_tbuf_drop_pool(p.serial); }   // the texel buffer views over its buffer (gfx_vk_tex.c), before the buffer itself goes or is kept
         int how = 0;   // (vk_ev) 0 freed (or a lazy pool that never got a buffer), 1 kept, 2 a slab's slot
         if (p.slab) { slab_give(p.slab, p.slot, mtl_last_fence() + 1); how = 2; }   // the slot goes back to its slab (the GPU may still read it until that submission is done)
@@ -1154,6 +1344,7 @@ void mtl_pool_del(const void *mem) {
 }
 extern int g_pool_slots;   // gfx_vk_exec.c: DM_VK_POOL_SLOTS (live)
 // back: a lazy pool is given its buffer (vk_pool_of); 0: it is only found (mtl_addr: the CPU's address of shader code at SetShaders, which the GPU may never read)
+// 2: as 1, for a range its caller found across chunks and counts itself when it has no buffer (vk_pool_bridge, gfx_vk_exec.c vk_cross): no [RED] count here
 static vkpool_t *pool_find(uint64_t addr, uint64_t len, int back) {
     // the pools this thread found, while none was added or removed: the replay looks up every buffer binding of every draw, and the read lock alone was ~6% of it.
     // One slot per hash of the address's 4 KB page (a hit is checked against the pool's range, so a slot shared by two pages only costs a miss). The last four
@@ -1183,17 +1374,22 @@ again:   // (pool_back found another pool in the entry: the one looked up was re
     if (!r)   // not in that one: the scan as before (pools over the same memory, and the range across two chunks it reports)
         for (int i = 0; i < g_npool; i++) if (addr >= g_pool[i].lo && addr + len <= g_pool[i].hi) { r = &g_pool[i]; break; }
                                            else if (addr >= g_pool[i].lo && addr < g_pool[i].hi && addr + len <= g_pool[i].end) across = 1;
+    // across chunks of one pool: the bridge over them (see "Ranges across chunks"). Not for back 0: mtl_addr's game threads keep what they find, and a bridge taken over
+    // keeps its fields but is no longer the range's (the chunk tells them the CPU address as well, mtl_addr)
+    if (!r && across && back) r = zcb_find(addr, addr + len);
     if (r) { serial = r->serial; lazy = __atomic_load_n(&r->lazy, __ATOMIC_ACQUIRE); if (lazy == 1 && r->lazy_at && pool_ns() < r->lazy_at) lazy = 2; }
     pthread_rwlock_unlock(&g_pool_mu);
     if (lazy && !back) return r;   // (not kept in the cache, which holds pools with their buffer)
     if (lazy == 2) r = NULL;   // its buffer could not be made (pool_back said why), for now or for good
     else if (lazy) { int b = pool_back(r, serial); if (b > 0) goto again; if (b) r = NULL; }
+    if (!r && across && back) r = zcb_make(addr, len);   // no bridge yet: made now (its chunks given their buffer first where lazy)
     if (r && back && !__atomic_load_n(&r->used, __ATOMIC_RELAXED) && !__atomic_exchange_n(&r->used, 1, __ATOMIC_RELAXED)) __atomic_fetch_add(&g_used_bytes, r->hi - r->lo, __ATOMIC_RELAXED);
     if (r) { if (c.gen != g) { memset(&c, 0, sizeof c); c.gen = g; } c.p[ck] = r; memmove(&c.last[1], &c.last[0], 3 * sizeof *c.last); c.last[0] = r; }
-    if (!r && across) { static uint64_t n; uint64_t k = ++n; if (!(k & (k - 1))) LOG("[RED] [vk] %llu ranges across two chunks of a memory pool (DM_VK_ZC_CHUNK_MB; this one %#llx +%#llx): no buffer for them", (unsigned long long)k, (unsigned long long)addr, (unsigned long long)len); }
+    if (!r && across && back == 1) { static uint64_t n; uint64_t k = ++n; if (!(k & (k - 1))) LOG("[RED] [vk] %llu ranges across chunks of a memory pool with no bridge buffer over them (DM_VK_ZC_CHUNK_MB, DM_VK_ZC_BRIDGE; this one %#llx +%#llx): no buffer for them", (unsigned long long)k, (unsigned long long)addr, (unsigned long long)len); }
     return r;
 }
 vkpool_t *vk_pool_of(uint64_t addr, uint64_t len) { return pool_find(addr, len, 1); }
+vkpool_t *vk_pool_bridge(uint64_t addr, uint64_t len) { return pool_find(addr, len, 2); }   // vk_pool_of for a range across chunks its caller counts (vk_cross): the bridge over them, NULL if none
 uint32_t vk_pool_gen(void) { return __atomic_load_n(&g_pool_gen, __ATOMIC_ACQUIRE); }   // pools added or removed (gfx_vk_exec.c's descriptor set memo: vk_pool_of's results hold while it is unchanged)
 int vk_buf_at(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off) {
     if (!len) len = 1;
@@ -1205,6 +1401,8 @@ int vk_buf_at(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off) {
 }
 int mtl_addr(uint64_t addr, uint64_t len, void **buf, uint64_t *off) {
     vkpool_t *p = pool_find(addr, len ? len : 1, 0);
+    // across chunks of one pool: the chunk its first byte is in, as the chunks are one piece of the game's memory (only the GPU needs a bridge over them)
+    if (!p && len > 1 && (p = pool_find(addr, 1, 0)) && (addr + len < addr || addr + len > p->end)) p = NULL;
     if (!p) return 0;
     if (buf) *buf = (void *)(uintptr_t)p->lo; if (off) *off = addr - p->lo; return 1;
 }
@@ -1214,6 +1412,7 @@ void mtl_alias_drop_pool(const void *pool) { void vk_tex_drop_pool(const void *)
 void vk_pool_set_flags(const void *mem, int flags) {
     pthread_rwlock_rdlock(&g_pool_mu);
     for (int i = 0; i < g_npool; i++) if (g_pool[i].base == (uint64_t)(uintptr_t)mem) g_pool[i].flags = flags;   // (every chunk of it)
+    for (int j = 0; j < g_nzcb; j++) if (g_zcb_live[j] && g_zcb[j].base == (uint64_t)(uintptr_t)mem) g_zcb[j].flags = flags;   // (and every bridge over them)
     pthread_rwlock_unlock(&g_pool_mu);
 }
 static uint64_t g_sync_bytes, g_sync_full;   // copied pools: bytes copied by the incremental sync, full copies
