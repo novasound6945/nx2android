@@ -973,13 +973,26 @@ static int bc_standin_ok(const vkimg_t *im, const vkfmt_t *cf, const vkfmt_t *vf
 // upload or first clear, after a full barrier that also orders it after the earlier submissions' reads of the copy (the buffer ends with one before the draws). It is copied
 // again when the texture's content can have changed since: after a fill recorded on the CPU's side (cgen: an upload, a linear copy, a movie frame, the first clear) at the next
 // read, and for a texture the GPU writes (gpu_w: an attachment, a storage image, a copy or clear destination, which keep no generation) once a present while it is read so,
-// which takes what the draws before that upload buffer wrote (a write in the draws after it reaches the copy at the next present). Only single-sample colour textures of one
-// layer, up to AS3D_MAX bytes: above it, or where the device has no 3D image of the format and size, the dummy and the [RED] line as before, which names the reason.
+// which takes what the draws before that upload buffer wrote (a write in the draws after it reaches the copy at the next present).
+// A 2D array there gives one layer the same way. Romance of the Three Kingdoms 8 Remake's colour grading (pixel shader 630ae2257b5b832d, the main view's last pass) reads
+// slots 3 and 4 with TEXS 3D.LZ (both sampler3D in the game's reflection) at the colour's log and gamma-2.2 encodings, the second mixed in by a uniform weight (c5 +0x14, and
+// read only where it is above 0); in gameplay slot 4 holds a 1280x720 RGBA8 render target of 5 layers (nvn target 4): 32 [RED] lines a run, a dummy every frame. A 3D
+// instruction carries no array index, so where the header decides the addressing it most likely reads the layer the header starts at, at (u, v), its third coordinate unused:
+// the view's first layer, as this file's 2D reads of an array take (tex_view). The copy holds that layer alone (as3d_layer; a read through a view of another layer copies
+// again, and two layers read in one upload command buffer get a [RED] line, as only the last reaches both). The other reading, the instruction's 3D addressing over the
+// layers as slices (depth = the layer count, the third coordinate normalized over them), is not taken: neither is measured on the hardware, it would copy all the layers at
+// each present (17.6 MB against 3.5 MB here), and in that pass neither gives a grading volume (a render target is no LUT: the game most likely leaves the slot stale with the
+// weight at 0). Only single-sample colour 2D textures and 2D arrays (not cube views of them), up to AS3D_MAX bytes a layer: above it, or where the device has no 3D image
+// of the format and size, the dummy and the [RED] line as before, which names the reason, as it does for the kinds the copy does not take.
 // DM_VK_TEX3D_COPY=0 (live, gfx_vk_exec.c tex_desc_for): the dummy for all of them, as before
-enum { AS3D_MAX = 4 << 20 };   // 4 MB, a 1024x1024 RGBA8 texture: the copy doubles its texture's memory and each copy again moves all of it (the neutral texture above: 256 bytes)
-uint64_t g_as3d_made, g_as3d_copies, g_as3d_binds;   // (gfx_vk.h)
+// 12 MB a layer (its share of the image's memory as the driver sized it): a 1920x1080 RGBA8 or a 1280x720 RGBA16F layer with the driver's padding, the largest a game draws its
+// frame in. A source the GPU writes is copied again once a present while it is read, so a copy moves at most 2 x 12 MB a present (0.7 GB/s at 30 presents, under 2% of an
+// Adreno 740's bandwidth) and holds as much memory again; the 8x8 neutral texture above: 256 bytes, the grading pass's layer: 3.5 MB (was 4 MB a texture: that layer fit, but
+// not the same target at 1080p)
+enum { AS3D_MAX = 12 << 20 };
+uint64_t g_as3d_made, g_as3d_copies, g_as3d_binds, g_as3d_bytes;   // (gfx_vk.h)
 __thread const char *vk_view_no3d;
-static const char *const as3d_why[] = {NULL, "over the 4 MB cap", "the device has no 3D image of its format and size", "its image could not be made"};
+static const char *const as3d_why[] = {NULL, "its layer is over the 12 MB cap", "the device has no 3D image of its format and size", "its image could not be made"};   // (im->as3d_no: refused once)
 // The copy of im, empty (the device's limits from vkGetPhysicalDeviceImageFormatProperties); NULL and *no the reason (as3d_why) where there is none. Its sampling views take the
 // formats im's do (tex_view): its format list where it has one (DM_VK_UBWC), MUTABLE_FORMAT where it had it. Sampled and copied only: no storage or attachment usage
 static vkimg_t *as3d_new(const vkimg_t *im, int *no) {
@@ -1001,30 +1014,37 @@ static vkimg_t *as3d_new(const vkimg_t *im, int *no) {
     sh->layout = VK_IMAGE_LAYOUT_UNDEFINED;
     return sh;
 }
-// im's levels into its copy sh, in the upload command buffer (above). While im has no content yet (never prepared) the copy keeps its own (zeros), and is copied at the next read
-static void as3d_copy(vkimg_t *sh, const vkimg_t *im) {
+// im's levels of layer ly into its copy sh, in the upload command buffer (above). While im has no content yet (never prepared) the copy keeps its own (zeros), and is copied at the next read
+static void as3d_copy(vkimg_t *sh, const vkimg_t *im, uint32_t ly) {
     VkCommandBuffer cb = vk_upload_cmd();
     vk_img_barrier_all(cb);   // after im's upload or clear in this buffer, and after the earlier submissions' reads of sh
     if (sh->layout != VK_IMAGE_LAYOUT_GENERAL) vk_tex_prepare(cb, sh);
     if (im->layout != VK_IMAGE_LAYOUT_GENERAL) return;
-    VkImageCopy r[32]; uint32_t n = 0;   // (one region a level: a 2D layer into the 3D slice, extent depth 1 = the layer count)
+    VkImageCopy r[32]; uint32_t n = 0;   // (one region a level: one 2D layer into the 3D slice, extent depth 1 = the layer count)
     for (uint32_t l = 0; l < im->levels && n < 32; l++)
-        r[n++] = (VkImageCopy){{VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1}, {0, 0, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1}, {0, 0, 0}, {im->w >> l ? im->w >> l : 1, im->h >> l ? im->h >> l : 1, 1}};
+        r[n++] = (VkImageCopy){{VK_IMAGE_ASPECT_COLOR_BIT, l, ly, 1}, {0, 0, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1}, {0, 0, 0}, {im->w >> l ? im->w >> l : 1, im->h >> l ? im->h >> l : 1, 1}};
     vkCmdCopyImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, sh->img, VK_IMAGE_LAYOUT_GENERAL, n, r);
-    sh->as3d_cgen = im->cgen + 1; sh->as3d_frame = g_tex_frame + 1; g_as3d_copies++;
+    sh->as3d_cgen = im->cgen + 1; sh->as3d_frame = g_tex_frame + 1; sh->as3d_up = g_up_gen; sh->as3d_layer = ly; g_as3d_copies++; g_as3d_bytes += sh->vk_bytes;
 }
-// im: a texture's image looked up in this submission, read by a binding that declares a 3D image (tex_view). Its 3D copy, made or copied again as above; NULL where im is not a
-// single-sample 2D colour image of one layer, or its copy is refused (vk_view_no3d then says why)
-static vkimg_t *as3d_get(vkimg_t *im) {
-    if ((im->vtype != VK_IMAGE_VIEW_TYPE_2D && im->vtype != VK_IMAGE_VIEW_TYPE_2D_ARRAY) || im->layers != 1 || im->d != 1 || im->samples > 1 || im->aspect != VK_IMAGE_ASPECT_COLOR_BIT ||
-        !(im->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || !vk_sub_open()) return NULL;
+// im: a texture's image looked up in this submission, read by a binding that declares a 3D image through a view of type type (its target's) whose first layer is ly (tex_view).
+// Its 3D copy, made or copied again as above; NULL where im is not a 2D colour image or 2D array of one sample (a 1D one: none, and no reason), or its copy is refused
+// (vk_view_no3d then says why)
+static vkimg_t *as3d_get(vkimg_t *im, VkImageViewType type, uint32_t ly) {
+    if (im->d != 1 || ly >= im->layers || im->vtype == VK_IMAGE_VIEW_TYPE_1D || im->vtype == VK_IMAGE_VIEW_TYPE_1D_ARRAY) return NULL;
+    const char *no = (im->vtype != VK_IMAGE_VIEW_TYPE_2D && im->vtype != VK_IMAGE_VIEW_TYPE_2D_ARRAY) || (type != VK_IMAGE_VIEW_TYPE_2D && type != VK_IMAGE_VIEW_TYPE_2D_ARRAY) ? "a cube texture or view" :
+                     im->samples > 1 ? "multisampled" : im->aspect != VK_IMAGE_ASPECT_COLOR_BIT ? "a depth or stencil image" :
+                     !(im->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ? "its image cannot be copied from" : !vk_sub_open() ? "no submission is open" : NULL;
+    if (no) { vk_view_no3d = no; return NULL; }
     vkimg_t *sh = im->as3d;
-    if (!sh && !im->as3d_no) { if (im->vk_bytes > AS3D_MAX) im->as3d_no = 1; else if ((sh = as3d_new(im, &im->as3d_no))) { im->as3d = sh; g_as3d_made++; } }   // (refused once: no try at every read)
+    if (!sh && !im->as3d_no) { if (im->vk_bytes / (im->layers ? im->layers : 1) > AS3D_MAX) im->as3d_no = 1; else if ((sh = as3d_new(im, &im->as3d_no))) { im->as3d = sh; g_as3d_made++; } }   // (refused once: no try at every read)
     if (!sh) { vk_view_no3d = as3d_why[im->as3d_no]; return NULL; }
-    if (sh->as3d_cgen != im->cgen + 1 || (im->gpu_w && sh->as3d_frame != g_tex_frame + 1)) as3d_copy(sh, im);
+    if (sh->as3d_layer != ly && sh->as3d_cgen && ((void)vk_upload_cmd(), sh->as3d_up == g_up_gen))   // (begun, so g_up_gen is this buffer's)
+        VKRED_ONCE(178, "a 2D array of %ux%u (%u layers, nvn format %#x) is read as a 3D image through views of layers %u and %u in one upload command buffer: its one 3D copy holds the last for both",
+                   im->w, im->h, im->layers, im->nvn_format, sh->as3d_layer, ly);
+    if (sh->as3d_cgen != im->cgen + 1 || (im->gpu_w && sh->as3d_frame != g_tex_frame + 1) || sh->as3d_layer != ly) as3d_copy(sh, im, ly);
     g_as3d_binds++; return sh;
 }
-// as3d: a sampled binding that declares a 3D image (vk_tex_view_3d): a 2D texture is read through its 3D copy (as3d_get) where it has one
+// as3d: a sampled binding that declares a 3D image (vk_tex_view_3d): a 2D texture or 2D array is read through its 3D copy (as3d_get) where it has one
 static VkImageView tex_view(const tex_t *t, const view_t *vw, int dim, int arrayed, int as_attachment, vkimg_t **img_out, VkFormat vfmt, int as3d) {
     vkimg_t *im = vk_tex(t); if (img_out) *img_out = im;
     if (!im) return VK_NULL_HANDLE;
@@ -1075,9 +1095,9 @@ static VkImageView tex_view(const tex_t *t, const view_t *vw, int dim, int array
             }
             if (want == VK_IMAGE_VIEW_TYPE_CUBE) nly = 6;
         } else {
-            // a 2D texture read as a 3D one keeps its own type (view_misfit then gives the binding a dummy), unless its 3D copy is read instead (as3d_get)
-            if (want == VK_IMAGE_VIEW_TYPE_3D && im->d == 1) { vkimg_t *sh = as3d && im->vtype != VK_IMAGE_VIEW_TYPE_3D ? as3d_get(im) : NULL;
-                if (sh) { im = sh; copy3d = 1; if (img_out) *img_out = sh; } else want = type; }
+            // a 2D texture read as a 3D one keeps its own type (view_misfit then gives the binding a dummy), unless its 3D copy is read instead (as3d_get: a 2D array's of the view's first layer)
+            if (want == VK_IMAGE_VIEW_TYPE_3D && im->d == 1) { vkimg_t *sh = as3d && im->vtype != VK_IMAGE_VIEW_TYPE_3D ? as3d_get(im, type, ly0) : NULL;
+                if (sh) { im = sh; copy3d = 1; ly0 = 0; nly = 1; if (img_out) *img_out = sh; } else want = type; }
             if ((want == VK_IMAGE_VIEW_TYPE_1D || want == VK_IMAGE_VIEW_TYPE_1D_ARRAY) != (type == VK_IMAGE_VIEW_TYPE_1D || type == VK_IMAGE_VIEW_TYPE_1D_ARRAY)) want = type;
         }
         type = want;

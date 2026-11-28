@@ -161,8 +161,9 @@ struct vkimg {
     uint64_t wseq, rseen;             // when it was last rendered to (gfx_vk_tex.c g_wseq); the newest overlapping write already reported
     uint64_t vk_bytes;                // its memory as the driver sized it (gfx_vk_tex.c vk_tex_mem: the [mem] line)
     uint64_t cgen;                    // its content's generation: one more at each fill recorded on the CPU's side (an upload, a linear copy, a movie frame, the first-use clear; gfx_vk_tex.c)
-    vkimg_t *as3d;                    // a 2D image a shader declares a 3D image over: its copy as a 3D image of depth 1 (gfx_vk_tex.c "3D reads of 2D textures"), freed with it
-    uint64_t as3d_cgen, as3d_frame;   // such a copy: its image's cgen + 1 and the present + 1 at its last copy into it (0: never copied)
+    vkimg_t *as3d;                    // a 2D image (or 2D array) a shader declares a 3D image over: its copy, one layer of it as a 3D image of depth 1 (gfx_vk_tex.c "3D reads of 2D textures"), freed with it
+    uint64_t as3d_cgen, as3d_frame, as3d_up;   // such a copy: its image's cgen + 1, the present + 1 and the upload command buffer (g_up_gen) at its last copy into it (0: never copied)
+    uint32_t as3d_layer;              // and the layer of its image it holds
     int as3d_no;                      // why the image has no such copy (gfx_vk_tex.c as3d_why), 0 none refused
     struct vk_tb2d *tb2d;             // a 1D or 2D image a shader reads as a texel buffer: its row 0 of level 0 copied into a buffer (gfx_vk_tex.c "texel buffer reads of 1D and 2D textures"), freed with it
     int tb2d_no;                      // why the image has no such copy (gfx_vk_tex.c tb2d_why), 0 none refused
@@ -182,8 +183,8 @@ void vk_lrz_forget(vkimg_t *im);                                 // an image is 
 int vk_window_bottom_up(void);                                   // the game draws in lower-left origin mode: its window image is stored bottom-up (gfx_vk_exec.c)
 VkImageView vk_tex_view(const tex_t *t, const view_t *v, int dim, int arrayed, int as_attachment, vkimg_t **img_out);   // a view for sampling / storage / rendering
 VkImageView vk_tex_view_as(const tex_t *t, const view_t *v, int dim, int arrayed, int as_attachment, vkimg_t **img_out, VkFormat want);   // the same, in the format want (a storage view of the shader's integer class; 0: the texture's own)
-VkImageView vk_tex_view_3d(const tex_t *t, const view_t *v, vkimg_t **img_out);   // a sampled binding that declares a 3D image: vk_tex_view's, a 2D texture's through its 3D copy of depth 1 (*img_out the copy)
-extern uint64_t g_as3d_made, g_as3d_copies, g_as3d_binds;   // such copies made, copies into them recorded, and views of them handed out (gfx_vk_exec.c tex_desc_for's lines)
+VkImageView vk_tex_view_3d(const tex_t *t, const view_t *v, vkimg_t **img_out);   // a sampled binding that declares a 3D image: vk_tex_view's, a 2D texture's (a 2D array's view's first layer) through its 3D copy of depth 1 (*img_out the copy)
+extern uint64_t g_as3d_made, g_as3d_copies, g_as3d_binds, g_as3d_bytes;   // such copies made, copies into them recorded, views of them handed out, and the bytes those copies wrote (gfx_vk_exec.c tex_desc_for's lines)
 // a sampled texel buffer binding over a 1D or 2D texture: a view of its row 0 of level 0 through a copy in a buffer (gfx_vk_tex.c "texel buffer reads of 1D and 2D textures"); as_float:
 // the binding declares no integer format (DM_VK_TBUF_FLOAT may view 32-bit integer texels as floats); *cls the view's class for the shader variants (0 float, 1 uint, 2 sint).
 // VK_NULL_HANDLE where there is none, and *why says why
@@ -195,7 +196,7 @@ vkimg_t *vk_tex_by_id(int tid, const view_t **view_out, const tex_t **tex_out); 
 VkSampler vk_samp_by_id(int sid);
 extern __thread VkFormat vk_view_fmt; extern __thread uint32_t vk_view_layers; extern __thread VkImageUsageFlags vk_view_usage;   // the format, layer count and inherited usage of the view vk_tex_view last returned on this thread
 extern __thread VkImageViewType vk_view_type; extern __thread VkImageAspectFlags vk_view_aspect; extern __thread uint32_t vk_view_samples; extern __thread int vk_view_of3d;   // and its type, aspect, the image's samples, and whether it is a 2D (array) view of a 3D image
-extern __thread const char *vk_view_no3d;   // vk_tex_view_3d: why a 2D texture it was given has no 3D copy (over the size cap, ...), NULL otherwise
+extern __thread const char *vk_view_no3d;   // vk_tex_view_3d: why a 2D texture it was given has no 3D copy (over the size cap, multisampled, ...), NULL otherwise
 enum { VK_DUMMY_FLOAT, VK_DUMMY_UINT, VK_DUMMY_SINT, VK_DUMMY_DEPTH };   // vk_dummy_view kind: the texels the binding declares (a depth comparison: a depth format)
 VkImageView vk_dummy_view(int dim, int arrayed, int ms, int storage, int kind);
 VkSampler vk_dummy_sampler(void);

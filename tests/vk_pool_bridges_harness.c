@@ -1,5 +1,6 @@
 // Fixture for test_vk_pool_bridges.py: gfx_vk_core.c's pool table, lookups, removal and chunk bridges ("Ranges across chunks") compiled unchanged, with Vulkan
-// and the hardware buffers mocked. The markers are replaced by the production code; argv[1] names the case. A chunk here is 1 MB and the sparse block 64 KB
+// and the hardware buffers mocked, and the buffer copy that uses them (mtl_sub_copy: a source with no GPU buffer read from the CPU's bytes, vk_buf_why). The markers
+// are replaced by the production code; argv[1] names the case. A chunk here is 1 MB and the sparse block 64 KB
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan_core.h>
 #include <vulkan/vulkan_android.h>
@@ -134,6 +135,31 @@ static PFN_vkVoidFunction p_vkGetInstanceProcAddr(VkInstance i, const char *n) {
 /* DEL */
 /* FIND */
 /* FLAGS */
+
+// mtl_sub_copy's surroundings: where guest memory is (a heap, the guest's address space, a module's image, a sparse virtual pool), and what it records, in order
+// (R vk_cpu_ready, L the pass ended and the uniform updates landed, S scratch taken, U the bytes read into it, B a full barrier, C the copy, W the GPU write noted)
+static uint64_t g_heap_lo, g_heap_hi, g_as_lo, g_as_hi, g_mod_lo, g_mod_hi, g_sparse_lo, g_sparse_hi;
+int dm_guest_readable(uint64_t a, size_t n) { return a >= g_heap_lo && a + n <= g_heap_hi ? 1 : 0; }
+int dm_guest_as_contains(uintptr_t a) { return a >= g_as_lo && a < g_as_hi; }
+const char *dm_module_at(uint64_t a, size_t n) { return a >= g_mod_lo && a + n <= g_mod_hi ? "main" : NULL; }
+const void *nvn_sparse_address_pool(uint64_t a, uint64_t n) { return a >= g_sparse_lo && a + n <= g_sparse_hi ? (const void *)(uintptr_t)1 : NULL; }
+static char g_seq[512]; static int g_nseq;
+static void seq(char c) { assert(g_nseq + 1 < (int)sizeof g_seq); g_seq[g_nseq++] = c; g_seq[g_nseq] = 0; }
+static void seq_reset(void) { g_nseq = 0; g_seq[0] = 0; }
+static uint64_t g_ready_a, g_read_a, g_wrote_a, g_wrote_n;
+#define SCRATCH ((VkBuffer)(uintptr_t)0x5000)
+#define MAIN_CB ((VkCommandBuffer)(uintptr_t)0x77)
+void vk_cpu_ready(uint64_t a, uint64_t n) { seq('R'); g_ready_a = a; }
+static void vk_end_pass_land(void) { seq('L'); }
+static VkCommandBuffer vk_cmd(void) { return MAIN_CB; }
+static uint8_t g_scr[1 << 16]; static uint8_t *g_scr_last;
+static void *vk_scratch(VkDeviceSize n, VkDeviceSize align, VkBuffer *buf, VkDeviceSize *off) { assert(n <= sizeof g_scr - 64 && align == 16); seq('S'); *buf = SCRATCH; *off = 64; return g_scr_last = g_scr + 64; }
+void vk_ubd_read(uint64_t a, uint64_t n, uint8_t *dst) { seq('U'); g_read_a = a; assert(dst == g_scr_last); memset(dst, 0xab, n); }
+static void vk_img_barrier_all(VkCommandBuffer cb) { assert(cb == MAIN_CB); seq('B'); }
+static struct { VkBuffer s, d; VkBufferCopy r; int n; } g_cp;
+static void vkCmdCopyBuffer(VkCommandBuffer cb, VkBuffer s, VkBuffer d, uint32_t n, const VkBufferCopy *r) { assert(cb == MAIN_CB && n == 1); seq('C'); g_cp.s = s; g_cp.d = d; g_cp.r = r[0]; g_cp.n++; }
+void vk_gpu_wrote(uint64_t a, uint64_t n) { seq('W'); g_wrote_a = a; g_wrote_n = n; }
+/* COPY */
 
 // ---- the cases ----
 enum { C = 0x100000 };   // the chunk size of these pools
@@ -287,13 +313,62 @@ static void case_fallbacks(void) {
     g_create_fail = 0; assert(vk_pool_of(B + 3 * C - 0x100, 0x200));   // (tried again at the next lookup)
 }
 
+// buffer copies whose source has no GPU buffer: from the CPU's bytes where it can read them (in command order, after vk_cpu_ready), dropped with a [RED] line that
+// says where the range is otherwise; a copy inside the pools as ever
+static const char *log_from(size_t at) { return g_log + at; }
+static void case_copy(void) {
+    make_pool(B, POOL, 0);
+    g_heap_lo = 0x7a00000000ull; g_heap_hi = 0x7b00000000ull; g_as_lo = 0x7900000000ull; g_as_hi = 0x7c00000000ull; g_mod_lo = 0x5500000000ull; g_mod_hi = g_mod_lo + 0x100000;
+    // inside the pool: the GPU copies between its buffers, nothing read on the CPU's side, nothing logged
+    size_t at = g_nlog; seq_reset(); mtl_sub_copy(B + 0x1000, B + 0x2000, 0x100);
+    assert(!strcmp(g_seq, "LBCBW") && g_cp.s == chunk(B, 0)->buf && g_cp.d == chunk(B, 0)->buf && g_cp.r.srcOffset == 0x1000 && g_cp.r.dstOffset == 0x2000 && g_cp.r.size == 0x100);
+    assert(g_wrote_a == B + 0x2000 && g_wrote_n == 0x100 && g_nlog == at);
+    // the source in the guest heap, in no pool (ROMANCE OF THE THREE KINGDOMS 8 REMAKE's 1,024 bytes from 0x7a1e424000): the GPU writes to it waited for, the bytes read
+    // into scratch, then copied from there into the pool in command order; a line that says where they were, no [RED]
+    const uint64_t S = 0x7a1e424000ull, D = B + 0x67400; at = g_nlog;
+    seq_reset(); mtl_sub_copy(S, D, 1024);
+    assert(!strcmp(g_seq, "RLSUBCBW") && g_ready_a == S && g_read_a == S && g_cp.s == SCRATCH && g_cp.r.srcOffset == 64 && g_cp.r.size == 1024);
+    assert(g_cp.d == chunk(B, 0)->buf && g_cp.r.dstOffset == 0x67400 && g_wrote_a == D && g_wrote_n == 1024 && g_scr[64] == 0xab && g_scr[64 + 1023] == 0xab);
+    assert(!has_red() && strstr(log_from(at), "[vk] buffer copy 0x7a1e424000 → 0x7975067400, 1024 bytes: its source is in the guest heap, in no memory pool (the nearest below: 0x7975300000 +0x80000"));
+    assert(strstr(log_from(at), "copied from the CPU's bytes (1 copies so far, 1.0 KB)"));
+    // a module's image and a sparse virtual pool's pages (read through its page table by vk_ubd_read): the same
+    at = g_nlog; seq_reset(); mtl_sub_copy(g_mod_lo + 0x40, D, 64); assert(!strcmp(g_seq, "RLSUBCBW") && strstr(log_from(at), "its source is in a module's image main, in no memory pool (no pool below it)"));
+    g_sparse_lo = 0x7b80000000ull; g_sparse_hi = g_sparse_lo + 0x1000000;
+    at = g_nlog; seq_reset(); mtl_sub_copy(g_sparse_lo + 0x10, D, 256); assert(!strcmp(g_seq, "RLSUBCBW") && strstr(log_from(at), "its source is in a sparse virtual pool, its pages there not one physical run"));
+    // a lazy chunk that could not be given its buffer: its pages are the game's own, read the same way
+    static const uint64_t B2 = 0x7990000000ull; make_pool(B2, POOL, 1); g_back_fail = 1;
+    at = g_nlog; seq_reset(); mtl_sub_copy(B2 + 0x100, D, 64); g_back_fail = 0;
+    assert(!strcmp(g_seq, "RLSUBCBW") && g_read_a == B2 + 0x100 && strstr(log_from(at), "its source is in the memory pool 0x7990000000 +0x380000, its chunk 0x7990000000 +0x100000 without a buffer (lazy, not given one yet)"));
+    // a pool finalized since, in the heap: read, with a [RED] line (a command that ran after its pool went)
+    static const uint64_t B3 = 0x7a20000000ull; pool_add_one((const void *)(uintptr_t)B3, 0x10000, B3, B3 + 0x10000, 0); mtl_pool_del((const void *)(uintptr_t)B3);
+    at = g_nlog; seq_reset(); mtl_sub_copy(B3 + 0x100, D, 16);
+    assert(!strcmp(g_seq, "RLSUBCBW") && strstr(log_from(at), "[RED] [vk] buffer copy 0x7a20000100 → 0x7975067400, 16 bytes: its source is in the memory pool 0x7a20000000 +0x10000, finalized in submission 1 (this is 1), in the guest heap; copied"));
+    // memory the CPU cannot read, a copy over the cap, a destination with no buffer: dropped, nothing recorded, a [RED] line that says where and why
+    int cps = g_cp.n;
+    at = g_nlog; seq_reset(); mtl_sub_copy(0x7950000000ull, D, 64);
+    assert(!g_nseq && g_cp.n == cps && strstr(log_from(at), "[RED] [vk] buffer copy outside the memory pools (0x7950000000 → 0x7975067400, 64 bytes): its source is in the guest's address space outside its open heap, mapped alias pages and every memory pool (no pool below it); dropped (1 so far)"));
+    at = g_nlog; mtl_sub_copy(0x1000, D, 64); assert(!g_nseq && strstr(log_from(at), "its source is outside the guest's address space, every module's image and every memory pool; dropped (2 so far)"));
+    at = g_nlog; mtl_sub_copy(B + POOL - 0x10, D, 0x20); assert(!g_nseq && strstr(log_from(at), "its source is from the memory pool 0x7975000000 +0x380000 0x10 bytes past its end, where the CPU cannot read it"));
+    static const uint64_t B4 = 0x7960000000ull; pool_add_one((const void *)(uintptr_t)B4, 32u << 20, B4, B4 + (32u << 20), 0);   // (a destination for 16 MB: one chunk of 32)
+    at = g_nlog; mtl_sub_copy(g_heap_lo, B4, (16u << 20) + 1);
+    assert(!g_nseq && strstr(log_from(at), "its source is in the guest heap, in no memory pool (the nearest below: 0x7990300000 +0x80000, ends 0x6fc80000 before it), over the 16 MB a copy is taken from the CPU's bytes; dropped (4 so far)"));
+    at = g_nlog; mtl_sub_copy(B + 0x100, 0x7a30000000ull, 64); assert(!g_nseq && g_cp.n == cps && strstr(log_from(at), "(0x7975000100 → 0x7a30000000, 64 bytes): its destination is in the guest heap, in no memory pool"));
+    // the lines after the 8th come at powers of two of the count
+    at = g_nlog; for (int i = 0; i < 20; i++) mtl_sub_copy(0x1000, D, 4);
+    int lines = 0; for (const char *q = log_from(at); (q = strstr(q, "dropped (")); q++) lines++;
+    assert(lines == 4 && strstr(log_from(at), "dropped (8 so far)") && strstr(log_from(at), "dropped (16 so far)") && !strstr(log_from(at), "dropped (17 so far)"));   // (6, 7, 8, 16)
+    // across two chunks with no bridge (no sparse binding): the chunks' pages, read the same way
+    g_zcb_dev = 0; at = g_nlog; seq_reset(); mtl_sub_copy(B + C - 0x10, D, 0x20);
+    assert(!strcmp(g_seq, "RLSUBCBW") && strstr(log_from(at), "its source is across chunks of the memory pool 0x7975000000 +0x380000 with no bridge buffer over them (from its chunk 0x7975000000 +0x100000)"));
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     V.inst = (VkInstance)(uintptr_t)1; V.pd = (VkPhysicalDevice)(uintptr_t)2; V.dev = (VkDevice)(uintptr_t)3; V.q = (VkQueue)(uintptr_t)4;
     V.props.limits.sparseAddressSpaceSize = 1ull << 40; V.mem.memoryTypeCount = 2;
     V.mem.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT; V.mem.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
     static const struct { const char *name; void (*run)(void); } cases[] = {{"inside", case_inside}, {"cross", case_cross}, {"three", case_three}, {"lazy", case_lazy}, {"remove", case_remove},
-        {"inner", case_inner}, {"off", case_off}, {"switch", case_switch}, {"noimport", case_noimport}, {"fallbacks", case_fallbacks}};
+        {"inner", case_inner}, {"off", case_off}, {"switch", case_switch}, {"noimport", case_noimport}, {"fallbacks", case_fallbacks}, {"copy", case_copy}};
     for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) if (!strcmp(argv[1], cases[i].name)) { cases[i].run(); return 0; }
     fprintf(stderr, "no case %s\n", argv[1]); return 2;
 }

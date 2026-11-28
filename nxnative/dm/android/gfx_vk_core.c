@@ -511,6 +511,10 @@ static void pool_ord_remove(int i) {
     int n = g_npool + 1, w = 0;
     for (int r = 0; r < n; r++) { uint16_t v = g_pool_ord[r]; if (v == i) continue; g_pool_ord[w++] = v == g_npool ? (uint16_t)i : v; }
 }
+// The game pools removed last, with the submission open when they went (mtl_pool_del, under the write lock): a buffer copy that finds no buffer for its range says
+// when that range was a pool's (vk_buf_why)
+enum { POOL_GONE = 32 };
+static struct { uint64_t base, end, fence; } g_pool_gone[POOL_GONE]; static unsigned g_npool_gone;
 static int recv_fds(int sock, int *fds, int max) {
     char data[4096], ctl[CMSG_SPACE(sizeof(int) * 16)]; struct iovec iov = {data, sizeof data};
     struct msghdr m = {0}; m.msg_iov = &iov; m.msg_iovlen = 1; m.msg_control = ctl; m.msg_controllen = sizeof ctl;
@@ -1319,6 +1323,7 @@ void mtl_pool_del(const void *mem) {
         VkBuffer zb[ZCB_MAX]; uint64_t zs[ZCB_MAX]; int nz = zcb_take((uint64_t)(uintptr_t)mem, zb, zs);
         if (i == g_npool) { pthread_rwlock_unlock(&g_pool_mu); pthread_mutex_unlock(&g_nest_mu); pthread_mutex_unlock(&g_lazy_mu); zcb_free(zb, zs, nz); return; }
         vkpool_t p = g_pool[i]; g_pool[i] = g_pool[--g_npool]; pool_ord_remove(i); __atomic_fetch_add(&g_pool_gen, 1, __ATOMIC_RELEASE);
+        if (!g_npool_gone || g_pool_gone[(g_npool_gone - 1) % POOL_GONE].base != p.base) g_pool_gone[g_npool_gone++ % POOL_GONE] = (typeof(g_pool_gone[0])){p.base, p.end, mtl_last_fence() + 1};   // (once a pool, at its first chunk)
         __atomic_fetch_sub(&g_pool_live[pool_live_kind(&p)], p.hi - p.lo, __ATOMIC_RELAXED);
         int inner = 0, inlazy = 0;   // its pages go back to the pool around it, as one step against that pool's remap, and against pool_back when that pool is lazy, still without its buffer
         for (int j = 0; j < g_npool && p.zero_copy; j++) { inner |= pool_within(&p, &g_pool[j]); inlazy |= pool_within(&p, &g_pool[j]) && __atomic_load_n(&g_pool[j].lazy, __ATOMIC_ACQUIRE) == 1; }
@@ -1999,12 +2004,77 @@ void vk_img_barrier_all(VkCommandBuffer cb) {
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &b, 0, NULL, 0, NULL);
 }
 void vk_gpu_wrote(uint64_t a, uint64_t n);
+void vk_ubd_read(uint64_t a, uint64_t n, uint8_t *dst);
+int dm_guest_readable(uint64_t a, size_t n); int dm_guest_as_contains(uintptr_t a);   // host/hle_svc.c
+const char *dm_module_at(uint64_t a, size_t n);   // host/loader.c
+// Why [a, a + n) has no GPU buffer (vk_buf_at found none), into out, and in *cpu whether the CPU can read all of it now (1) for a copy from its bytes (mtl_sub_copy):
+// BW_POOL a chunk of a pool with no buffer (a lazy one that could not be given one: pool_back said why), BW_ACROSS across chunks of a pool with no bridge over them
+// (pool_find said why), BW_PAST running past a pool's end, BW_SPARSE in a sparse virtual pool whose pages there are not one physical run (unmapped ones read as zeros),
+// BW_GONE in a pool removed since (POOL_GONE), BW_HEAP / BW_ALIAS the guest's heap or its mapped alias pages in no pool, BW_MODULE a module's image, BW_GUEST elsewhere in
+// the guest's address space (pages that may not be mapped), BW_OUTSIDE none of them (the host's own memory). A pool's chunks are the game's own memory as the CPU maps it
+// (a zero-copy chunk's pages are its buffer's), so their bytes are readable where the GPU has no buffer for them
+enum { BW_POOL = 1, BW_ACROSS, BW_PAST, BW_SPARSE, BW_GONE, BW_HEAP, BW_ALIAS, BW_MODULE, BW_GUEST, BW_OUTSIDE };
+static int vk_buf_why(uint64_t a, uint64_t n, char *out, size_t on, int *cpu) {
+    int k = 0, lazy = 0, rd = 0; uint64_t base = 0, end = 0, lo = 0, hi = 0, gone = 0, below = 0, below_end = 0; const char *mod = NULL;
+    if (!n) n = 1;
+    if (nvn_sparse_address_pool(a, n)) k = BW_SPARSE;   // (its pages' runs are pools of their own: a range over two is not one pool's)
+    pthread_rwlock_rdlock(&g_pool_mu);
+    for (int i = 0; i < g_npool && !k; i++) { const vkpool_t *p = &g_pool[i];
+        if (p->lo <= a && p->lo >= below) { below = p->lo; below_end = p->hi; }
+        if (a < p->lo || a >= p->hi) continue;
+        base = p->base; end = p->end; lo = p->lo; hi = p->hi; lazy = __atomic_load_n(&p->lazy, __ATOMIC_ACQUIRE);
+        k = a + n <= p->hi ? BW_POOL : a + n <= p->end ? BW_ACROSS : BW_PAST; }
+    for (unsigned j = 0; j < POOL_GONE && j < g_npool_gone && !k; j++) { unsigned e = (g_npool_gone - 1 - j) % POOL_GONE;   // the newest first
+        if (a >= g_pool_gone[e].base && a + n <= g_pool_gone[e].end) { k = BW_GONE; base = g_pool_gone[e].base; end = g_pool_gone[e].end; gone = g_pool_gone[e].fence; } }
+    pthread_rwlock_unlock(&g_pool_mu);
+    if (k != BW_SPARSE && k != BW_POOL && k != BW_ACROSS) { rd = dm_guest_readable(a, n); if (!rd) mod = dm_module_at(a, n); }
+    if (!k) k = rd == 1 ? BW_HEAP : rd == 2 ? BW_ALIAS : mod ? BW_MODULE : dm_guest_as_contains((uintptr_t)a) ? BW_GUEST : BW_OUTSIDE;
+    if (cpu) *cpu = k == BW_POOL || k == BW_ACROSS || k == BW_SPARSE || rd || mod;
+    const char *where = rd == 1 ? "in the guest heap" : rd == 2 ? "in mapped alias pages" : mod ? "in a module's image" : "where the CPU cannot read it";
+    unsigned long long A = base, B = end - base, L = lo, H = hi - lo; char nb[96] = "no pool below it";
+    if (below_end) snprintf(nb, sizeof nb, "the nearest below: %#llx +%#llx, ends %#llx before it", (unsigned long long)below, (unsigned long long)(below_end - below), (unsigned long long)(a - below_end));
+    switch (k) {
+    case BW_POOL: snprintf(out, on, "in the memory pool %#llx +%#llx, its chunk %#llx +%#llx without a buffer (%s)", A, B, L, H, lazy == 2 ? "lazy, it could not be given one" : lazy ? "lazy, not given one yet" : "none made"); break;
+    case BW_ACROSS: snprintf(out, on, "across chunks of the memory pool %#llx +%#llx with no bridge buffer over them (from its chunk %#llx +%#llx)", A, B, L, H); break;
+    case BW_PAST: snprintf(out, on, "from the memory pool %#llx +%#llx %#llx bytes past its end, %s", A, B, (unsigned long long)(a + n - end), where); break;
+    case BW_SPARSE: snprintf(out, on, "in a sparse virtual pool, its pages there not one physical run (unmapped ones read as zeros)"); break;
+    case BW_GONE: snprintf(out, on, "in the memory pool %#llx +%#llx, finalized in submission %llu (this is %llu), %s", A, B, (unsigned long long)gone, (unsigned long long)(mtl_last_fence() + 1), where); break;
+    case BW_HEAP: case BW_ALIAS: case BW_MODULE: snprintf(out, on, "%s%s%s, in no memory pool (%s)", where, mod ? " " : "", mod ? mod : "", nb); break;
+    case BW_GUEST: snprintf(out, on, "in the guest's address space outside its open heap, mapped alias pages and every memory pool (%s)", nb); break;
+    default: snprintf(out, on, "outside the guest's address space, every module's image and every memory pool"); break;
+    }
+    return k;
+}
+// A copy whose source has no GPU buffer (vk_buf_why), from memory the CPU can read: its bytes as a GPU read sees them at this point of the command stream, taken now
+// into scratch memory (vk_cpu_ready first waits for the GPU writes to it that may not be done; vk_ubd_read applies the uniform updates in flight, and reads a sparse
+// pool through its page table), then copied in command order as any copy. Romance of the Three Kingdoms 8 Remake copied 1,024 bytes from 0x7a1e424000 into a pool at
+// 0x798aa67400 at 5.6 s (Retroid Pocket 6), and the copy was dropped ("[RED] buffer copy outside the memory pools", once a run). On the Switch the GPU reads only pool
+// memory, so the host lost the range's pool or its buffer (the line says which); the game's bytes there are still what the copy would read. Up to CPU_COPY_MAX a copy:
+// a larger one, or memory the CPU cannot read, is dropped with a [RED] line that says where it is. So is a copy into memory with no GPU buffer (its bytes would have to
+// come back from the GPU after the submission)
+enum { CPU_COPY_MAX = 16 << 20 };
+static uint64_t g_cpucopy_n, g_cpucopy_bytes, g_copy_red;   // copies from the CPU's bytes, their bytes; copies dropped
+static void copy_red(const char *side, uint64_t src, uint64_t dst, uint64_t n, const char *why) {
+    uint64_t k = ++g_copy_red;
+    if (k <= 8 || !(k & (k - 1))) LOG("[RED] [vk] buffer copy outside the memory pools (%#llx → %#llx, %llu bytes): its %s is %s; dropped (%llu so far)", (unsigned long long)src, (unsigned long long)dst,
+                                      (unsigned long long)n, side, why, (unsigned long long)k);
+}
 void mtl_sub_copy(uint64_t src, uint64_t dst, uint64_t n) {
-    VkBuffer sb, db; VkDeviceSize so, dof;
+    VkBuffer sb, db; VkDeviceSize so, dof; char why[384]; int cpu = 0;
     if (!n) return;
-    if (!vk_buf_at(src, n, &sb, &so) || !vk_buf_at(dst, n, &db, &dof)) { VKRED_ONCE(1, "buffer copy outside the memory pools (%#llx → %#llx, %llu bytes)", (unsigned long long)src, (unsigned long long)dst, (unsigned long long)n); return; }
+    if (!vk_buf_at(dst, n, &db, &dof)) { vk_buf_why(dst, n, why, sizeof why, NULL); copy_red("destination", src, dst, n, why); return; }
+    if (!vk_buf_at(src, n, &sb, &so)) {
+        int k = vk_buf_why(src, n, why, sizeof why, &cpu);
+        if (!cpu || n > CPU_COPY_MAX) { if (cpu) snprintf(why + strlen(why), sizeof why - strlen(why), ", over the %d MB a copy is taken from the CPU's bytes", CPU_COPY_MAX >> 20); copy_red("source", src, dst, n, why); return; }
+        uint64_t c = ++g_cpucopy_n; g_cpucopy_bytes += n;
+        if (c <= 8 || !(c & (c - 1))) LOG("%s[vk] buffer copy %#llx → %#llx, %llu bytes: its source is %s; copied from the CPU's bytes (%llu copies so far, %.1f KB)", k == BW_GONE ? "[RED] " : "",
+                                          (unsigned long long)src, (unsigned long long)dst, (unsigned long long)n, why, (unsigned long long)c, g_cpucopy_bytes / 1024.0);   // (from a pool already gone: a stale command)
+        vk_cpu_ready(src, n);   // (before the scratch: it may end this part of the submission)
+    }
     vk_end_pass_land();
-    VkCommandBuffer cb = vk_cmd(); vk_img_barrier_all(cb);
+    VkCommandBuffer cb = vk_cmd();
+    if (cpu) { uint8_t *p = vk_scratch(n, 16, &sb, &so); vk_ubd_read(src, n, p); }
+    vk_img_barrier_all(cb);
     VkBufferCopy r = {so, dof, n}; vkCmdCopyBuffer(cb, sb, db, 1, &r);
     vk_img_barrier_all(cb); vk_gpu_wrote(dst, n);
 }

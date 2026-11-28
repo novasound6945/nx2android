@@ -150,6 +150,14 @@ module_t *module_of(const void *p) {
     }
     return NULL;
 }
+// The name of the module whose image (code, data and bss, all mapped readable) holds the whole range, NULL if none: the replay's buffer copies from memory in no pool say where it is
+// (Android's gfx_vk_core.c mtl_sub_copy), and read it from there
+const char *dm_module_at(uint64_t a, size_t n) {
+    module_t *m = module_of((const void *)(uintptr_t)a);
+    if (!m || !n || a + n < a) return NULL;
+    uint64_t b = (uint64_t)(uintptr_t)m->base;
+    return a >= b && a + n <= b + m->size ? m->name : NULL;
+}
 
 // Whether main imports a symbol whose name starts with prefix (an undefined dynamic symbol: one main calls but another module defines), for behaviour that follows what the game uses
 int dm_main_imports(const char *prefix) {

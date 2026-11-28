@@ -192,16 +192,18 @@ static int tex_desc_for(int st, const dmsv_bind *b, uint64_t h, VkDescriptorImag
         extern __thread VkFormat vk_view_fmt;
         VkFormat vf = 0; const vkfmt_t *tf = sc && !view_num(t, v) ? vk_fmt(v && v->set_format ? v->format : t->d.format) : NULL;
         if (tf && !tf->compressed && !tf->dec && !tf->depth && !tf->stencil) vf = vk_int_fmt(tf->bpb, sc == 2);
-        // a sampled binding that declares a 3D image: a 2D texture there is read through its 3D copy of depth 1 (gfx_vk_tex.c "3D reads of 2D textures"; DM_VK_TEX3D_COPY)
+        // a sampled binding that declares a 3D image: a 2D texture there (a 2D array: its view's first layer) is read through its 3D copy of depth 1 (gfx_vk_tex.c "3D reads of 2D textures"; DM_VK_TEX3D_COPY)
         int as3d = !storage && b->dim == 2 && g_tex3d_copy; uint64_t made = g_as3d_made, binds = g_as3d_binds;
         vkimg_t *im = NULL; ii->imageView = vf ? vk_tex_view_as(t, v, b->dim, b->flags & 1, 0, &im, vf) : as3d ? vk_tex_view_3d(t, v, &im) : vk_tex_view(t, v, b->dim, b->flags & 1, 0, &im); if (storage && im) im->gpu_w = 1;
         const char *no3d = as3d ? vk_view_no3d : NULL;
         // with its sampler: the copy has one slice, so where the sampler's third wrap clamps to the border (NVN wrap 4, 5) a read off the slice's centre takes in the border colour, which a 2D read never does
         if (g_as3d_made != made && im) { static int n; if (n++ < 16) { uint64_t sq; char sd[256]; void vk_samp_describe_at(int sid, uint64_t seq, char *out, size_t n); vk_samp_describe_at(samp_id(st, b, h, &sq), 0, sd, sizeof sd);
-            VKLOG("shader %016llx binding %d (slot %d) declares a 3D image over texture id %d (nvn format %#x target %d %ux%u, %u levels): it reads a 3D copy of depth 1 (%llu bytes; %llu copies made); %s",
-                  S.sh[st] ? (unsigned long long)S.sh[st]->key : 0ull, (int)b->binding, (int)b->reg, tid, t->d.format, t->d.target, t->d.width, t->d.height, im->levels, (unsigned long long)im->vk_bytes, (unsigned long long)g_as3d_made, sd); } }
+            VKLOG("shader %016llx binding %d (slot %d) declares a 3D image over texture id %d (nvn format %#x target %d %ux%ux%u, %u levels): it reads a 3D copy of depth 1 of its layer %u (%llu bytes; %llu copies made); %s",
+                  S.sh[st] ? (unsigned long long)S.sh[st]->key : 0ull, (int)b->binding, (int)b->reg, tid, t->d.format, t->d.target, t->d.width, t->d.height, t->d.depth, im->levels, im->as3d_layer,
+                  (unsigned long long)im->vk_bytes, (unsigned long long)g_as3d_made, sd); } }
         if (g_as3d_binds != binds && !(g_as3d_binds & (g_as3d_binds - 1)))
-            VKLOG("3D bindings over 2D textures: %llu reads of their 3D copies, %llu copies made, %llu copies into them recorded", (unsigned long long)g_as3d_binds, (unsigned long long)g_as3d_made, (unsigned long long)g_as3d_copies);
+            VKLOG("3D bindings over 2D textures: %llu reads of their 3D copies, %llu copies made, %llu copies into them recorded (%.1f MB)", (unsigned long long)g_as3d_binds, (unsigned long long)g_as3d_made,
+                  (unsigned long long)g_as3d_copies, g_as3d_bytes / 1048576.0);
         if (vf && ii->imageView && vk_view_fmt == vf) { static int once; if (!once++) VKLOG("storage image: nvn format %#x viewed as vk %d for a %s image binding", t->d.format, vf, sc == 1 ? "uint" : "int"); }
         // DM_VK_BIND_DUMP=<pixel shader key hex>:<binding>: write the storage of the texture that binding really resolved to (slots alone are polluted by stale
         // entries from earlier draws and say nothing about which binding reads which); deswizzle it offline with the dimensions in the line

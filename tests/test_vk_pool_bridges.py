@@ -4,7 +4,9 @@ A pool over the chunk size comes in chunks, each a hardware buffer and a memory 
 through a sparse buffer over the chunks it spans, bound to their own memory. The production pool table, lookup (pool_find and its caches), pool creation
 (pool_add_one), removal (mtl_pool_del) and the bridge code are compiled unchanged (tests/vk_pool_bridges_harness.c) and run case by case: a range inside a
 chunk, across one chunk end, over three chunks and into a smaller last one, across chunks of a lazy pool not given its buffer yet, a bridge taken over by a
-larger one, the bridges dropped with their pool before its chunks' memory, pools inside pools (has_inner), and the fallbacks without sparse binding.
+larger one, the bridges dropped with their pool before its chunks' memory, pools inside pools (has_inner), and the fallbacks without sparse binding. The buffer
+copy over them (mtl_sub_copy) too: a source with no GPU buffer is read from the CPU's bytes where they can be read (the guest heap, a module's image, a sparse
+pool, a lazy chunk with no buffer, chunks with no bridge, a pool finalized since), and dropped with a [RED] line that says where it is otherwise.
 """
 from pathlib import Path
 import shutil
@@ -17,7 +19,7 @@ from porter.toolchain import find_ndk
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import csrc  # noqa: E402
 
-CASES = ('inside', 'cross', 'three', 'lazy', 'remove', 'inner', 'off', 'switch', 'noimport', 'fallbacks')
+CASES = ('inside', 'cross', 'three', 'lazy', 'remove', 'inner', 'off', 'switch', 'noimport', 'fallbacks', 'copy')
 
 
 def line(text, head):
@@ -45,6 +47,7 @@ def harness():
                  + csrc.function(core, 'int vk_buf_at(')
                  + csrc.function(core, 'int mtl_addr(')),
         'FLAGS': csrc.function(core, 'void vk_pool_set_flags('),
+        'COPY': csrc.between(core, 'void vk_ubd_read(uint64_t a, uint64_t n, uint8_t *dst);\n', 'void mtl_sub_fill(uint64_t dst, uint64_t n, uint32_t value) {'),
     }
     code = (csrc.REPO / 'tests/vk_pool_bridges_harness.c').read_text(encoding='utf-8')
     for marker, value in parts.items():
@@ -103,6 +106,9 @@ class PoolBridges(unittest.TestCase):
 
     def test_misaligned_chunks_refused_binds_and_failed_buffers(self):
         self.run_case('fallbacks')
+
+    def test_buffer_copy_from_memory_with_no_gpu_buffer(self):
+        self.run_case('copy')
 
     def test_every_case_is_run(self):
         names = [n for n in dir(self) if n.startswith('test_') and n != 'test_every_case_is_run']

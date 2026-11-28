@@ -124,6 +124,13 @@ static _Atomic int64_t g_alias_mapped;   // bytes mapped in the alias region (pa
 static pthread_mutex_t g_phys_mu = PTHREAD_MUTEX_INITIALIZER;   // mem_map_limit: the pool check and the map it allows are one step
 // The alias region and the bytes mapped in it (hle_os.c's address region counts)
 void svc_alias_range(uint8_t **base, size_t *size, uint64_t *mapped) { mem_init(); *base = g_alias; *size = g_alias_cap; *mapped = (uint64_t)atomic_load(&g_alias_mapped); }
+// Whether the CPU can read the whole range without a fault: 1 in the heap's open part (dm_guest_heap_readable), 2 in pages of the alias region all mapped (MapPhysicalMemory), 0 otherwise
+// (a stack mapping counts as neither). For the replay's buffer copies from memory in no pool (Android's gfx_vk_core.c mtl_sub_copy), which read it at record time
+int dm_guest_readable(uint64_t a, size_t n) {
+    if (dm_guest_heap_readable(a, n)) return 1;
+    uint64_t b = (uint64_t)(uintptr_t)g_alias;
+    return g_alias && g_alias_bits && n && a >= b && n <= g_alias_cap && a - b <= g_alias_cap - n && !alias_unmapped(a - b, n) ? 2 : 0;
+}
 
 // Diagnostic DM_ALIAS_WINDOWS=<window MB>: every 30 s, the mapped memory of each window of that size in the alias region (windows aligned to the size in absolute addresses, counted from the page
 // bitmap; windows with nothing mapped are left out). For sizing an allocator that reserves fixed, aligned windows and commits pages from each window's start: Unreal's FMallocBinned3 takes
