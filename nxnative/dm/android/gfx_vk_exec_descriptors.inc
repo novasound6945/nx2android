@@ -101,15 +101,19 @@ static VkSampler samp_cached(int sid) {
     VkSampler s = vk_samp_by_id(sid); c[k].gen = g; c[k].sid = sid; c[k].s = s; return s;
 }
 static uint64_t g_tex_sseq;   // stage_set: the bind count of the texture slot being collected (0 for handles read from memory)
-static VkSampler samp_for(int st, const dmsv_bind *b, uint64_t texh, int nearest) {   // nearest: its unfiltered twin (integer views)
-    int sid = 0; uint64_t seq = 0;
+static int samp_id(int st, const dmsv_bind *b, uint64_t texh, uint64_t *seq) {   // the sampler ID a binding takes, and the bind count of its slot (0 for IDs read from memory)
+    int sid = 0; *seq = 0;
     switch (b->samp) {
-    case RS_TEX: sid = (int)(texh >> 20); seq = g_tex_sseq; break;
-    case RS_SLOT: sid = b->samp_arg >= 0 && b->samp_arg < 128 ? (int)(S.samp[st][b->samp_arg] >> 20) : 0; seq = sid ? S.samp_sseq[st][b->samp_arg] : 0; break;
+    case RS_TEX: sid = (int)(texh >> 20); *seq = g_tex_sseq; break;
+    case RS_SLOT: sid = b->samp_arg >= 0 && b->samp_arg < 128 ? (int)(S.samp[st][b->samp_arg] >> 20) : 0; *seq = sid ? S.samp_sseq[st][b->samp_arg] : 0; break;
     case RS_ID: sid = b->samp_arg; break;
     case RS_UBO: sid = (int)(mem_handle(ubo_word(st, b->samp_arg & 0xff, b->samp_arg >> 8) & ~0xfffffull) >> 20); break;
     default: break;
     }
+    return sid;
+}
+static VkSampler samp_for(int st, const dmsv_bind *b, uint64_t texh, int nearest) {   // nearest: its unfiltered twin (integer views)
+    uint64_t seq; int sid = samp_id(st, b, texh, &seq);
     VkSampler vk_samp_by_id_nearest(int sid), vk_samp_at(int sid, uint64_t seq, int nearest); uint64_t mtl_samp_seq(void);
     if (!g_samp_snap || seq >= mtl_samp_seq()) seq = 0;   // no registration since the bind: the newest (the cached lookups)
     VkSampler s = !sid ? VK_NULL_HANDLE : seq ? vk_samp_at(sid, seq, nearest) : nearest ? vk_samp_by_id_nearest(sid) : samp_cached(sid);
@@ -188,7 +192,16 @@ static int tex_desc_for(int st, const dmsv_bind *b, uint64_t h, VkDescriptorImag
         extern __thread VkFormat vk_view_fmt;
         VkFormat vf = 0; const vkfmt_t *tf = sc && !view_num(t, v) ? vk_fmt(v && v->set_format ? v->format : t->d.format) : NULL;
         if (tf && !tf->compressed && !tf->dec && !tf->depth && !tf->stencil) vf = vk_int_fmt(tf->bpb, sc == 2);
-        vkimg_t *im = NULL; ii->imageView = vf ? vk_tex_view_as(t, v, b->dim, b->flags & 1, 0, &im, vf) : vk_tex_view(t, v, b->dim, b->flags & 1, 0, &im); if (storage && im) im->gpu_w = 1;
+        // a sampled binding that declares a 3D image: a 2D texture there is read through its 3D copy of depth 1 (gfx_vk_tex.c "3D reads of 2D textures"; DM_VK_TEX3D_COPY)
+        int as3d = !storage && b->dim == 2 && g_tex3d_copy; uint64_t made = g_as3d_made, binds = g_as3d_binds;
+        vkimg_t *im = NULL; ii->imageView = vf ? vk_tex_view_as(t, v, b->dim, b->flags & 1, 0, &im, vf) : as3d ? vk_tex_view_3d(t, v, &im) : vk_tex_view(t, v, b->dim, b->flags & 1, 0, &im); if (storage && im) im->gpu_w = 1;
+        const char *no3d = as3d ? vk_view_no3d : NULL;
+        // with its sampler: the copy has one slice, so where the sampler's third wrap clamps to the border (NVN wrap 4, 5) a read off the slice's centre takes in the border colour, which a 2D read never does
+        if (g_as3d_made != made && im) { static int n; if (n++ < 16) { uint64_t sq; char sd[256]; void vk_samp_describe_at(int sid, uint64_t seq, char *out, size_t n); vk_samp_describe_at(samp_id(st, b, h, &sq), 0, sd, sizeof sd);
+            VKLOG("shader %016llx binding %d (slot %d) declares a 3D image over texture id %d (nvn format %#x target %d %ux%u, %u levels): it reads a 3D copy of depth 1 (%llu bytes; %llu copies made); %s",
+                  S.sh[st] ? (unsigned long long)S.sh[st]->key : 0ull, (int)b->binding, (int)b->reg, tid, t->d.format, t->d.target, t->d.width, t->d.height, im->levels, (unsigned long long)im->vk_bytes, (unsigned long long)g_as3d_made, sd); } }
+        if (g_as3d_binds != binds && !(g_as3d_binds & (g_as3d_binds - 1)))
+            VKLOG("3D bindings over 2D textures: %llu reads of their 3D copies, %llu copies made, %llu copies into them recorded", (unsigned long long)g_as3d_binds, (unsigned long long)g_as3d_made, (unsigned long long)g_as3d_copies);
         if (vf && ii->imageView && vk_view_fmt == vf) { static int once; if (!once++) VKLOG("storage image: nvn format %#x viewed as vk %d for a %s image binding", t->d.format, vf, sc == 1 ? "uint" : "int"); }
         // DM_VK_BIND_DUMP=<pixel shader key hex>:<binding>: write the storage of the texture that binding really resolved to (slots alone are polluted by stale
         // entries from earlier draws and say nothing about which binding reads which); deswizzle it offline with the dimensions in the line
@@ -218,9 +231,10 @@ static int tex_desc_for(int st, const dmsv_bind *b, uint64_t h, VkDescriptorImag
             if (!why) { num = view_num(t, v); real = 1; }
             else {   // a dummy of the declared type: float (a storage image: its declared class), depth where a comparison reads it
                 g_desc_misfit++; static int nm;
-                if (nm++ < 32) VKLOG("[RED] shader %016llx binding %d: texture id %d (nvn format %#x target %d %ux%ux%u, %u samples) gives a view (type %d, aspect %#x%s) that does not fit the declared image (dimension %d, arrayed %d, multisample %d%s): %s; a typed dummy instead (%llu so far)",
+                if (nm++ < 32) VKLOG("[RED] shader %016llx binding %d: texture id %d (nvn format %#x target %d %ux%ux%u, %u samples) gives a view (type %d, aspect %#x%s) that does not fit the declared image (dimension %d, arrayed %d, multisample %d%s): %s%s%s%s; a typed dummy instead (%llu so far)",
                                      S.sh[st] ? (unsigned long long)S.sh[st]->key : 0ull, (int)b->binding, tid, t->d.format, t->d.target, t->d.width, t->d.height, t->d.depth, vk_view_samples, (int)vk_view_type, (unsigned)vk_view_aspect,
-                                     vk_view_of3d ? ", of a 3D image" : "", (int)b->dim, b->flags & 1, (b->flags & 2) != 0, dref ? ", depth compared" : "", why, (unsigned long long)g_desc_misfit);
+                                     vk_view_of3d ? ", of a 3D image" : "", (int)b->dim, b->flags & 1, (b->flags & 2) != 0, dref ? ", depth compared" : "", why,
+                                     no3d ? " (no 3D copy of it: " : "", no3d ? no3d : "", no3d ? ")" : "", (unsigned long long)g_desc_misfit);
                 ii->imageView = vk_dummy_view(b->dim == 0xff ? 1 : b->dim, b->flags & 1, (b->flags & 2) != 0, storage, dref ? VK_DUMMY_DEPTH : sc);
             } }
         if (ii->imageView) { g_tvc[ck].epoch = g_set_epoch; g_tvc[ck].gen = g_tex_gen; g_tvc[ck].tid = tid; g_tvc[ck].dim = b->dim; g_tvc[ck].arr = b->flags & 1; g_tvc[ck].v = ii->imageView; g_tvc[ck].im = im; g_tvc[ck].num = num; g_tvc[ck].sc = sc; g_tvc[ck].fl = fl; g_tvc[ck].real = real; }

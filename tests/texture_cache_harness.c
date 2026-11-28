@@ -18,7 +18,7 @@ typedef struct vkimg {
     int64_t off,size; int flags,looked,packaged,pkg_sparse,pkg_released,gpu_w;
     const void *pkg_span,*pkg_mem,*lin_mem;size_t pkg_len,lin_len;
     void *img,*mem,*sub,*full;
-    struct vkimg *bc_draw; // No compressed-format stand-in in this family fixture.
+    struct vkimg *bc_draw,*as3d; // No compressed-format stand-in or 3D copy in this family fixture.
     unsigned family_formats,family_closed;
     int format,content;
     uint64_t key[8],rt_last,wseq; struct vkimg *ovl[8]; int novl;   // its storage key, last present drawn in + 1, last drawing; the overlap links (alias_link, as in production)

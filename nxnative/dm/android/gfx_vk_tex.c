@@ -287,7 +287,7 @@ void vk_tex_prepare(VkCommandBuffer cb, vkimg_t *im) {
     VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, 0, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
         VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, im->img, {im->aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS}};
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
-    im->layout = VK_IMAGE_LAYOUT_GENERAL;
+    im->layout = VK_IMAGE_LAYOUT_GENERAL; im->cgen++;   // (its first content: a 3D copy of it is taken again, as3d_get)
     // A new image's contents are undefined in Vulkan, where new Switch memory reads 0 (nxnative's Metal backend zeroes new textures too). Xenoblade Chronicles 3's water keeps
     // a texture that builds on its previous frame: made again by the switch to docked mode, it started from leftover memory, and blocks of it stayed on the water from then on.
     // So an image starts as zeros, before an upload or a draw replaces them. Block-compressed images can't be cleared; they are always uploaded
@@ -330,7 +330,7 @@ static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f, int track
               (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, f->vk, t->d.target, im->levels, im->layers, t->d.flags, t->d.stride, (unsigned long long)t->L.size,
               (const void *)t->mem, (int)t->L.tileH * 100 + t->d.pkg_block_h, im->packaged > 1 ? " (again)" : ""); } }
     if (track_writes && im->packaged < 100) im->packaged++;
-    VkCommandBuffer cb = vk_upload_cmd();
+    VkCommandBuffer cb = vk_upload_cmd(); im->cgen++;
     if (im->layout != VK_IMAGE_LAYOUT_GENERAL) vk_tex_prepare(cb, im);
     const uint8_t *mem = t->mem; uint8_t *copy = NULL;
     if ((im->pkg_sparse = sparse_tex(t))) {   // through the page table (see above); its physical pages stay protected, so no sweep releases them (pkg_mem NULL)
@@ -436,7 +436,7 @@ static void hf_copy(vkimg_t *im, const hbuf *b) {
     uint8_t *dst = vk_scratch(n, 16, &sb, &so); memcpy(dst, b->p, n);
     VkBufferImageCopy r = {so, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {(uint32_t)b->w, (uint32_t)b->h, 1}};
     vkCmdCopyBufferToImage(cb, sb, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
-    im->hf_gen = b->gen; g_hf_n++; g_hf_bytes += n;
+    im->hf_gen = b->gen; im->cgen++; g_hf_n++; g_hf_bytes += n;
 }
 // the replay, inside a submission, after vk_tex_ decided the image's content: the newest frame queued for this texture, or the last one again for an image that lacks it
 static void hf_apply(vkimg_t *im, const tex_t *t) {
@@ -502,7 +502,9 @@ extern uint64_t g_tex_frame;   // presents so far, for the packaged textures' la
 // last EVICT_KEEP presents go (their memory now holds another texture; one drawn again is made and filled again). Called with g_img_mu held
 enum { EVICT_KEEP = 60 };
 static uint64_t g_img_n, g_img_bytes, g_img_evicted;   // live images and their bytes, images evicted so far (vk_tex_sweep's line)
-static void img_drop(vkimg_t *im) { if (im->bc_draw) { vkimg_t *d = im->bc_draw; vk_lrz_forget(d); vk_tex_view_drop_all(d); if (d->sub) vk_defer_free_image_sub(d->img, d->sub); else vk_defer_free_image(d->img, d->mem); free(d); }
+// an image an image keeps of its own (its block-compressed stand-in bc_draw, its 3D copy as3d): its views, then the image once the GPU is past this submission
+static void img_drop_own(vkimg_t *d) { vk_lrz_forget(d); vk_tex_view_drop_all(d); if (d->sub) vk_defer_free_image_sub(d->img, d->sub); else vk_defer_free_image(d->img, d->mem); free(d); }
+static void img_drop(vkimg_t *im) { if (im->bc_draw) img_drop_own(im->bc_draw); if (im->as3d) img_drop_own(im->as3d);
     vk_lrz_forget(im); if (im->lin_mem) nvn_dirty_release(im->lin_mem, im->lin_len); if (im->packaged && !im->pkg_released && im->pkg_mem) nvn_dirty_release(im->pkg_mem, im->pkg_len); g_img_n--; g_img_bytes -= im->size > 0 ? (uint64_t)im->size : 0; alias_unlink(im); vk_tex_view_drop_all(im); if (im->full) vk_defer_free_view(im->full); if (im->sub) vk_defer_free_image_sub(im->img, im->sub); else vk_defer_free_image(im->img, im->mem); free(im); }
 static void img_evict(vkimg_t *o) {   // o is out of g_by_key already
     vk_ev(VKEV_EVICT, o->pool, (uint64_t)o->off, (uint64_t)o->w | (uint64_t)o->h << 16 | (uint64_t)(o->nvn_format & 0xffff) << 32 | (uint64_t)(o->samples & 0xff) << 48);   // (vk_device_lost)
@@ -686,26 +688,26 @@ uint64_t vk_tex_drop_idle(uint64_t idle, uint64_t *n_out) {
     for (int k = 64; k == 64;) {
         akey ks[64]; k = 0;
         for (uint32_t i = 0; i < g_by_key.cap && k < 64; i++) { vkimg_t *im = g_by_key.vals[i]; if (im && idle_img(im, idle)) memcpy(&ks[k++], g_by_key.keys + (size_t)i * g_by_key.klen, sizeof ks[0]); }
-        for (int j = 0; j < k; j++) { vkimg_t *im = nvn_hm_get(&g_by_key, &ks[j]); if (!im) continue; nvn_hm_del(&g_by_key, &ks[j]); bytes += im->vk_bytes; n++; img_drop(im); }
+        for (int j = 0; j < k; j++) { vkimg_t *im = nvn_hm_get(&g_by_key, &ks[j]); if (!im) continue; nvn_hm_del(&g_by_key, &ks[j]); bytes += im->vk_bytes + (im->as3d ? im->as3d->vk_bytes : 0); n++; img_drop(im); }
     }
     pthread_mutex_unlock(&g_img_mu);
     *n_out = n; return bytes;
 }
-// The live images and their memory as the driver sized it (block-compressed stand-ins included: summed here, so img_drop, the families and the stand-ins keep no count),
+// The live images and their memory as the driver sized it (block-compressed stand-ins and 3D copies included: summed here, so img_drop, the families and the stand-ins keep no count),
 // and those vk_tex_drop_idle would take (the [mem] line: gfx_vk_core.c mem_line)
 void vk_tex_mem(uint64_t idle, uint64_t *n, uint64_t *bytes, uint64_t *n_idle, uint64_t *idle_bytes) {
     pthread_mutex_lock(&g_img_mu);
     *n = g_img_n; *bytes = *n_idle = *idle_bytes = 0;
     for (int tb = 0; tb < 2; tb++) { const nvn_hmap *m = tb ? &g_by_serial : &g_by_key;
         for (uint32_t i = 0; i < m->cap; i++) { vkimg_t *im = m->vals[i]; if (!im) continue;
-            *bytes += im->vk_bytes + (im->bc_draw ? im->bc_draw->vk_bytes : 0);
-            if (!tb && idle_img(im, idle)) { ++*n_idle; *idle_bytes += im->vk_bytes; } } }
+            *bytes += im->vk_bytes + (im->bc_draw ? im->bc_draw->vk_bytes : 0) + (im->as3d ? im->as3d->vk_bytes : 0);
+            if (!tb && idle_img(im, idle)) { ++*n_idle; *idle_bytes += im->vk_bytes + (im->as3d ? im->as3d->vk_bytes : 0); } } }
     pthread_mutex_unlock(&g_img_mu);
 }
 // What the live images are (DM_VK_IMG_HIST, with each [mem] line): Luigi's Mansion 3 on an 8 GB device reached `images 1008 (2673 MB ...)` within 95 s and was killed, and the
 // trim freed 2 MB, as none of its images is packaged (its textures get their content from GPU copies, so idle_img never takes them). By kind (an attachment once, GPU-written,
 // packaged, other) with those not looked up for PKG_IDLE presents counted, and the 12 largest groups of one format and size. The stand-in of a block-compressed image
-// (bc_draw) counts in its image's bytes, as in vk_tex_mem. The fields are copied under g_img_mu; sorting and logging are after it
+// (bc_draw) and a 3D copy (as3d) count in their image's bytes, as in vk_tex_mem. The fields are copied under g_img_mu; sorting and logging are after it
 typedef struct { uint64_t bytes; uint32_t w, h, d, layers, levels, samples; int kind, nvn, vk, idle; } hist_img;
 typedef struct { hist_img k; uint64_t bytes; uint32_t n, idle; } hist_grp;
 static int hist_key_cmp(const void *a, const void *b) {
@@ -726,7 +728,7 @@ void vk_tex_hist_log(void) {
         for (uint32_t i = 0; i < m->cap && n < cap; i++) { const vkimg_t *im = m->vals[i]; if (!im) continue;
             hist_img *e = &v[n++];
             e->kind = im->rt_last ? 0 : im->gpu_w ? 1 : im->packaged ? 2 : 3;
-            e->bytes = im->vk_bytes + (im->bc_draw ? im->bc_draw->vk_bytes : 0);
+            e->bytes = im->vk_bytes + (im->bc_draw ? im->bc_draw->vk_bytes : 0) + (im->as3d ? im->as3d->vk_bytes : 0);
             e->nvn = im->nvn_format; e->vk = (int)im->fmt; e->w = im->w; e->h = im->h; e->d = im->d; e->layers = im->layers; e->levels = im->levels; e->samples = im->samples;
             e->idle = g_tex_frame - im->used >= PKG_IDLE; } }
     pthread_mutex_unlock(&g_img_mu);
@@ -791,7 +793,7 @@ static int lin_copy(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {   // 1 = th
     if (im->gpu_w) { if (!nvn_dirty_since_span(im->lin_span, t->mem, len, im->lin_stamp)) return 1; nvn_dirty_release(im->lin_mem, im->lin_len); im->lin_mem = NULL; im->gpu_w = 0; im->lin_gen = 0; }
     VkCommandBuffer cb = vk_upload_cmd();
     if (im->lin_gen == g_up_gen) return 1;
-    im->lin_gen = g_up_gen;
+    im->lin_gen = g_up_gen; im->cgen++;
     vk_img_barrier_all(cb);   // after the reads of earlier submissions
     if (im->layout != VK_IMAGE_LAYOUT_GENERAL) vk_tex_prepare(cb, im);
     VkBufferImageCopy r = {o, (uint32_t)(stride / f->bpb), 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {im->w, im->h, 1}};
@@ -954,7 +956,70 @@ static int bc_standin_ok(const vkimg_t *im, const vkfmt_t *cf, const vkfmt_t *vf
     if (im->levels > full) return 0;
     *bw_out = bw; *bh_out = bh; return 1;
 }
-VkImageView vk_tex_view_as(const tex_t *t, const view_t *vw, int dim, int arrayed, int as_attachment, vkimg_t **img_out, VkFormat vfmt) {
+// ---- 3D reads of 2D textures ----
+// A shader that declares a 3D image over a 2D texture. Romance of the Three Kingdoms XIV's campaign map draws with a vertex shader (ae839f0c53f1f54c) whose slots 8 and 9 are
+// sampler3D in the game's own reflection (sWind, sWindRipple, read with TEXS 3D.LZ): wind volumes its vertices sway by. Where no volume applies the game binds an 8x8 RGBA8 2D
+// texture there (nvn target 1), its neutral one. On the Switch the texture's header decides how it is sampled, so the shader most likely reads that texture's texels at (u, v);
+// in Vulkan a 3D descriptor over a 2D view is undefined (view_misfit, gfx_vk_exec.c), so the binding took a typed dummy of zeros ([RED], 16 and more times a binding every run)
+// and the sway read zeros instead. Such a binding now reads a copy of the texture as a 3D image of depth 1 (as3d: its format, size, levels and format list; Vulkan
+// copies a 2D layer into a 3D slice), made at the binding's first read and freed with the texture's image (img_drop_own: an eviction, its pool's end, the idle trim). The copy is
+// recorded in the upload command buffer, which runs before the draws of its submission (or part), as the binding may be inside a render pass: there it follows the texture's own
+// upload or first clear, after a full barrier that also orders it after the earlier submissions' reads of the copy (the buffer ends with one before the draws). It is copied
+// again when the texture's content can have changed since: after a fill recorded on the CPU's side (cgen: an upload, a linear copy, a movie frame, the first clear) at the next
+// read, and for a texture the GPU writes (gpu_w: an attachment, a storage image, a copy or clear destination, which keep no generation) once a present while it is read so,
+// which takes what the draws before that upload buffer wrote (a write in the draws after it reaches the copy at the next present). Only single-sample colour textures of one
+// layer, up to AS3D_MAX bytes: above it, or where the device has no 3D image of the format and size, the dummy and the [RED] line as before, which names the reason.
+// DM_VK_TEX3D_COPY=0 (live, gfx_vk_exec.c tex_desc_for): the dummy for all of them, as before
+enum { AS3D_MAX = 4 << 20 };   // 4 MB, a 1024x1024 RGBA8 texture: the copy doubles its texture's memory and each copy again moves all of it (the neutral texture above: 256 bytes)
+uint64_t g_as3d_made, g_as3d_copies, g_as3d_binds;   // (gfx_vk.h)
+__thread const char *vk_view_no3d;
+static const char *const as3d_why[] = {NULL, "over the 4 MB cap", "the device has no 3D image of its format and size", "its image could not be made"};
+// The copy of im, empty (the device's limits from vkGetPhysicalDeviceImageFormatProperties); NULL and *no the reason (as3d_why) where there is none. Its sampling views take the
+// formats im's do (tex_view): its format list where it has one (DM_VK_UBWC), MUTABLE_FORMAT where it had it. Sampled and copied only: no storage or attachment usage
+static vkimg_t *as3d_new(const vkimg_t *im, int *no) {
+    VkImageUsageFlags u = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    VkImageCreateFlags fl = im->cflags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT; VkImageFormatProperties fp;
+    if (vkGetPhysicalDeviceImageFormatProperties(V.pd, im->fmt, VK_IMAGE_TYPE_3D, VK_IMAGE_TILING_OPTIMAL, u, fl, &fp) || fp.maxExtent.width < im->w || fp.maxExtent.height < im->h ||
+        fp.maxMipLevels < im->levels) { *no = 2; return NULL; }
+    vkimg_t *sh = calloc(1, sizeof *sh); if (!sh) { *no = 3; return NULL; }
+    sh->w = im->w; sh->h = im->h; sh->d = 1; sh->layers = 1; sh->levels = im->levels; sh->samples = 1; sh->target = NVN_TEXTURE_TARGET_3D; sh->nvn_format = im->nvn_format;
+    sh->fmt = im->fmt; sh->vtype = VK_IMAGE_VIEW_TYPE_3D; sh->aspect = im->aspect; sh->fixed_fmt = im->fixed_fmt; sh->fmt2 = im->fmt2; sh->usage = u; sh->cflags = fl;
+    VkFormat fls[2] = {im->fmt, im->fmt2}; VkImageFormatListCreateInfo fli = {VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, NULL, im->fmt2 ? 2u : 1u, fls};
+    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, im->fixed_fmt ? &fli : NULL, fl, VK_IMAGE_TYPE_3D, im->fmt, {im->w, im->h, 1}, im->levels, 1, VK_SAMPLE_COUNT_1_BIT,
+                            VK_IMAGE_TILING_OPTIMAL, u, VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED};
+    if (vkCreateImage(V.dev, &ci, NULL, &sh->img)) { free(sh); *no = 3; return NULL; }
+    VkMemoryRequirements req; vkGetImageMemoryRequirements(V.dev, sh->img, &req); VkDeviceSize moff; sh->vk_bytes = req.size;
+    if (!(sh->mem = vk_image_memory(&req, vk_mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT), &moff, &sh->sub))) {
+        vkDestroyImage(V.dev, sh->img, NULL); free(sh); *no = 3; return NULL; }
+    VKCHK(vkBindImageMemory(V.dev, sh->img, sh->mem, moff));
+    sh->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    return sh;
+}
+// im's levels into its copy sh, in the upload command buffer (above). While im has no content yet (never prepared) the copy keeps its own (zeros), and is copied at the next read
+static void as3d_copy(vkimg_t *sh, const vkimg_t *im) {
+    VkCommandBuffer cb = vk_upload_cmd();
+    vk_img_barrier_all(cb);   // after im's upload or clear in this buffer, and after the earlier submissions' reads of sh
+    if (sh->layout != VK_IMAGE_LAYOUT_GENERAL) vk_tex_prepare(cb, sh);
+    if (im->layout != VK_IMAGE_LAYOUT_GENERAL) return;
+    VkImageCopy r[32]; uint32_t n = 0;   // (one region a level: a 2D layer into the 3D slice, extent depth 1 = the layer count)
+    for (uint32_t l = 0; l < im->levels && n < 32; l++)
+        r[n++] = (VkImageCopy){{VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1}, {0, 0, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1}, {0, 0, 0}, {im->w >> l ? im->w >> l : 1, im->h >> l ? im->h >> l : 1, 1}};
+    vkCmdCopyImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, sh->img, VK_IMAGE_LAYOUT_GENERAL, n, r);
+    sh->as3d_cgen = im->cgen + 1; sh->as3d_frame = g_tex_frame + 1; g_as3d_copies++;
+}
+// im: a texture's image looked up in this submission, read by a binding that declares a 3D image (tex_view). Its 3D copy, made or copied again as above; NULL where im is not a
+// single-sample 2D colour image of one layer, or its copy is refused (vk_view_no3d then says why)
+static vkimg_t *as3d_get(vkimg_t *im) {
+    if ((im->vtype != VK_IMAGE_VIEW_TYPE_2D && im->vtype != VK_IMAGE_VIEW_TYPE_2D_ARRAY) || im->layers != 1 || im->d != 1 || im->samples > 1 || im->aspect != VK_IMAGE_ASPECT_COLOR_BIT ||
+        !(im->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || !vk_sub_open()) return NULL;
+    vkimg_t *sh = im->as3d;
+    if (!sh && !im->as3d_no) { if (im->vk_bytes > AS3D_MAX) im->as3d_no = 1; else if ((sh = as3d_new(im, &im->as3d_no))) { im->as3d = sh; g_as3d_made++; } }   // (refused once: no try at every read)
+    if (!sh) { vk_view_no3d = as3d_why[im->as3d_no]; return NULL; }
+    if (sh->as3d_cgen != im->cgen + 1 || (im->gpu_w && sh->as3d_frame != g_tex_frame + 1)) as3d_copy(sh, im);
+    g_as3d_binds++; return sh;
+}
+// as3d: a sampled binding that declares a 3D image (vk_tex_view_3d): a 2D texture is read through its 3D copy (as3d_get) where it has one
+static VkImageView tex_view(const tex_t *t, const view_t *vw, int dim, int arrayed, int as_attachment, vkimg_t **img_out, VkFormat vfmt, int as3d) {
     vkimg_t *im = vk_tex(t); if (img_out) *img_out = im;
     if (!im) return VK_NULL_HANDLE;
     if (as_attachment) { im->wseq = ++g_wseq; im->gpu_w = 1; } else if (im->novl) alias_check(im);
@@ -987,7 +1052,7 @@ VkImageView vk_tex_view_as(const tex_t *t, const view_t *vw, int dim, int arraye
               static int n; if (n++ < 8) VKLOG("block-compressed image %ux%ux%u, %u levels (nvn format %#x), drawn into through views of format %#x: %s", im->w, im->h, im->d, im->levels, im->nvn_format, vw->format,
                                                d ? "its passes draw into a stand-in in blocks, filled from it before each and copied into it after (DM_VK_BC_DRAW)" : "the stand-in could not be made: drawn into itself"); }
           if (im->bc_draw) { im = im->bc_draw; im->bc_lv = lv0; im->bc_ly = ly0; im->bc_nly = nly; im->gpu_w = 1; if (img_out) *img_out = im; } } }
-    int target = vw && vw->set_target ? vw->target : im->target;
+    int target = vw && vw->set_target ? vw->target : im->target, copy3d = 0;
     VkImageViewType type = vtype_of(target);
     // what the shader declares wins over the object's target (a 2D render target sampled as an array, a cube face read as 2D)
     if (dim != 0xff && !as_attachment) {
@@ -1004,7 +1069,9 @@ VkImageView vk_tex_view_as(const tex_t *t, const view_t *vw, int dim, int arraye
             }
             if (want == VK_IMAGE_VIEW_TYPE_CUBE) nly = 6;
         } else {
-            if (want == VK_IMAGE_VIEW_TYPE_3D && im->d == 1) want = type;
+            // a 2D texture read as a 3D one keeps its own type (view_misfit then gives the binding a dummy), unless its 3D copy is read instead (as3d_get)
+            if (want == VK_IMAGE_VIEW_TYPE_3D && im->d == 1) { vkimg_t *sh = as3d && im->vtype != VK_IMAGE_VIEW_TYPE_3D ? as3d_get(im) : NULL;
+                if (sh) { im = sh; copy3d = 1; if (img_out) *img_out = sh; } else want = type; }
             if ((want == VK_IMAGE_VIEW_TYPE_1D || want == VK_IMAGE_VIEW_TYPE_1D_ARRAY) != (type == VK_IMAGE_VIEW_TYPE_1D || type == VK_IMAGE_VIEW_TYPE_1D_ARRAY)) want = type;
         }
         type = want;
@@ -1037,6 +1104,7 @@ VkImageView vk_tex_view_as(const tex_t *t, const view_t *vw, int dim, int arraye
     uci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (as_attachment) uci.usage = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0) | (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : 0);
     else if ((t->d.flags & NVN_TEXTURE_FLAGS_IMAGE) && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) uci.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    if (copy3d) uci.usage &= im->usage;   // (a 3D copy is sampled and copied only)
     VkImageViewCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, &uci, 0, im->img, type, fmt, swz, {aspect, lv0, nlv, ly0, nly}};
     VkImageView view; VkResult r = vkCreateImageView(V.dev, &ci, NULL, &view);
     if (r) { pthread_mutex_unlock(&g_view_mu); VKRED_ONCE(15, "vkCreateImageView failed (%d): type %d format %d levels %u+%u layers %u+%u of image %ux%ux%u", r, type, fmt, lv0, nlv, ly0, nly, im->w, im->h, im->layers); return VK_NULL_HANDLE; }
@@ -1047,6 +1115,10 @@ VkImageView vk_tex_view_as(const tex_t *t, const view_t *vw, int dim, int arraye
     vk_view_type = type; vk_view_aspect = aspect; vk_view_samples = im->samples; vk_view_of3d = im->vtype == VK_IMAGE_VIEW_TYPE_3D && type != VK_IMAGE_VIEW_TYPE_3D;
     return view;
 }
+VkImageView vk_tex_view_as(const tex_t *t, const view_t *vw, int dim, int arrayed, int as_attachment, vkimg_t **img_out, VkFormat vfmt) {
+    return tex_view(t, vw, dim, arrayed, as_attachment, img_out, vfmt, 0);
+}
+VkImageView vk_tex_view_3d(const tex_t *t, const view_t *vw, vkimg_t **img_out) { vk_view_no3d = NULL; return tex_view(t, vw, 2, 0, 0, img_out, 0, 1); }
 
 // ---------------- texture / sampler ID tables ----------------
 // A registration as the replay of each submission sees it. NVN's texture pool is memory the GPU reads as it runs, and a game rewrites an ID once the work
