@@ -1,9 +1,11 @@
-"""Romance of the Three Kingdoms XIV with Power Up Kit 1.0.10 main: the resource pump's loop edges sleep instead of yielding (dm/games/01006C5012DCE000/patches.py).
+"""Romance of the Three Kingdoms XIV with Power Up Kit 1.0.10 main: the resource pump's loop edges, and the polls of the zlib stream its loads read through, sleep instead of
+yielding (dm/games/01006C5012DCE000/patches.py).
 
 The game's main is not in the repository, so the original bytes are asserted by patch_nso.py at port time; this checks what the cut's new bytes do."""
 import glob
 import importlib.util
 from pathlib import Path
+import re
 import sys
 import unittest
 
@@ -54,6 +56,38 @@ class ResourcePumpCut(unittest.TestCase):
         old, new = self.cuts[HEAD + 8]
         self.assertEqual(dis(HEAD + 8, old), [(HEAD + 8, 'bl', '#0x1807110')])
         self.assertEqual(dis(HEAD + 8, new), [(HEAD + 8, 'b', f'#{CAVE_B:#x}')])
+
+
+YIELD_PLT = 0x1807110   # nn::os::YieldThread in main's PLT
+ZLIB_STUB, ZLIB_SLEEP_NS = 0xecd4, 50000   # the poll stub in the padding after the zlib stream's read (main+0xe970, ret at 0xecd0; the next function at 0xece0)
+ZLIB_POLLS = (0xdf7c, 0xdfec, 0xe2f0, 0xe3e4, 0xe664, 0xe6e8, 0xe834, 0xe9fc, 0xeb88)   # close main+0xdf20, detach 0xe270, skip 0xe360, read 0xe970: bl SignalEvent; bl YieldThread
+HLE_THREAD = GAMES.parent / 'host/hle_thread.c'
+
+
+class ZlibStreamPollCut(unittest.TestCase):
+    def setUp(self):
+        self.cuts = {off: (old, new) for off, old, new, _ in load(GAMES / '01006C5012DCE000/patches.py').CUTS[BUILD]}
+
+    def test_polls_call_the_stub(self):   # each poll's yield, and nothing else of the loop, becomes a call of the stub (a call: the stub's tail branch returns to the poll)
+        for off in ZLIB_POLLS:
+            old, new = self.cuts[off]
+            self.assertEqual(dis(off, old), [(off, 'bl', f'#{YIELD_PLT:#x}')], hex(off))
+            self.assertEqual(dis(off, new), [(off, 'bl', f'#{ZLIB_STUB:#x}')], hex(off))
+        self.assertTrue(all(0xdf20 <= off < ZLIB_STUB for off in ZLIB_POLLS))
+        self.assertEqual(sorted(off for off, (old, new) in self.cuts.items() if dis(off, old) == [(off, 'bl', f'#{YIELD_PLT:#x}')]), sorted(ZLIB_POLLS + (HEAD + 8,)))
+
+    def test_stub(self):   # padding (zero words) before the next function; SleepThread(50 µs) as a tail branch, so it returns to the bl's poll loop
+        old, new = self.cuts[ZLIB_STUB]
+        self.assertEqual(old, '00' * 8)
+        self.assertLessEqual(ZLIB_STUB + len(bytes.fromhex(new)), 0xece0)
+        self.assertEqual(dis(ZLIB_STUB, new), [(ZLIB_STUB, 'mov', f'w0, #{ZLIB_SLEEP_NS:#x}'), (ZLIB_STUB + 4, 'b', f'#{SLEEP_PLT:#x}')])
+
+    def test_host_sleeps_it(self):   # the host sleeps a SleepThread of 50 µs (svc 0x0B: from 20 µs it is a sleep, below a yield with the back-off) and sleep_precise does not return at once
+        src = HLE_THREAD.read_text()
+        floor = int(re.search(r'\|\| ns >= (\d+)\) dm_guest_sleep_ns\(ns\)', src).group(1))
+        early = int(re.search(r'if \(now \+ (\d+) >= dl\) return;', src).group(1))
+        self.assertGreaterEqual(ZLIB_SLEEP_NS, floor)
+        self.assertGreater(ZLIB_SLEEP_NS, early)
 
 
 if __name__ == '__main__':
