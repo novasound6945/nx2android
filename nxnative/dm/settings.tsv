@@ -303,6 +303,7 @@ DM_VK_FRONT	int		profile	start	gfx_vk_exec.c	the Vulkan front face for every dra
 DM_VK_FRONT_INVERT	bool		profile	?	gfx_vk_exec.c	the name DM_VK_FRONT=2 had in data packs made before (Disgaea 4 Return's)
 DM_VK_FS_NOKILL	hex		profile	start	gfx_vk_shader.c	pixel shader keys whose discards are left out (comma-separated)
 DM_VK_GPL	str		profile	start	gfx_vk_core.c gfx_vk_gpl.inc	graphics pipeline libraries (VK_EXT_graphics_pipeline_library); 0 = off
+DM_VK_GPL_ANNOUNCE	bool	1	profile	start	gfx_vk_gpl.inc	0 = a big bundle's shader parts are made only when a draw needs them, not when the game sets a program's shaders (fewer parts and less SPIR-V kept for an engine that sets thousands of programs at load: Romance of the Three Kingdoms XIV, 8,138 shaders, native heap 2.5 GB)
 DM_VK_GPL_BAKE	bool		profile	start	gfx_vk_gpl.inc	this fork's, at port time: every shader part of the bundle is compiled once into the driver's cache on disk (DM_ROOT/mesa, which then goes into the data pack); nothing is kept in memory, and a bake that was stopped goes on where it was
 DM_VK_GPL_DYN	int		debug	?	gfx_vk_exec.c	
 DM_VK_GPL_FSMS	bool		debug	live	gfx_vk_gpl.inc	every fragment part of a multisampled draw takes the draw's multisample state (diagnosis)

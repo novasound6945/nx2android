@@ -562,8 +562,14 @@ static void *gpl_ann_thread(void *arg) {
     return NULL;
 }
 void vk_gpl_announce(uint64_t key, int stage);
+// DM_VK_GPL_ANNOUNCE=0 (profile): a big bundle's parts are not made when the game sets a program's shaders, only when a draw needs them (DM_VK_ASYNC_PARTS: on the
+// background threads, the draw left out until they are ready). Romance of the Three Kingdoms XIV sets 8,138 shaders in programs during its logos and opening movie and
+// draws with 127 pipelines: their parts and the SPIR-V the shaders keep took the native heap from 256 MB to 2,513 MB (about 0.28 MB a shader) and, with its memory
+// pools, lmkd ended the game on an 8 GB Retroid Pocket 6 at 129 s. Off, a part is made the first time a draw needs it: that draw is late, nothing is kept for the rest
+static int gpl_announce_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_GPL_ANNOUNCE"); v = !(e && *e && !atoi(e)); if (!v) VKLOG("GPL: a big bundle's parts are made only when a draw needs them, not when the game sets a program (DM_VK_GPL_ANNOUNCE=0)"); } return v; }
 void vk_gpl_announce(uint64_t key, int stage) {   // (the game's thread: only queued here)
     if (!g_gpl_big || !V.gpl || !(stage == 0 || stage == 1 || stage == 5)) return;
+    if (!gpl_announce_on()) return;
     pthread_mutex_lock(&g_gaq_mu);
     if (!nvn_hm_get(&g_gann, &key)) {
         nvn_hm_put(&g_gann, &key, (void *)(uintptr_t)(tick() | 1));

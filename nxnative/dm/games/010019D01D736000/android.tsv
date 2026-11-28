@@ -1,0 +1,11 @@
+# ROMANCE OF THE THREE KINGDOMS 8 REMAKE: the western release's profile (0100C2A01A730000, 1.1.3) for the Asian release 010019D01D736000 (the friend's XCI
+# and update v65536): the same game. This fork's copy (2026-11-27); the western profile had no Android rows yet. Not yet run on a device.
+status	experimental
+package	org.nx2a.t010019d01d736000
+orientation	landscape
+# This fork's (2026-11-28, Retroid Pocket 6, 8 GB): Koei Tecmo's KTGL sets thousands of shaders in programs at load (Romance of the Three Kingdoms XIV: 8,138 in
+# its logos and opening movie, drawn with 127 pipelines), and with a bundle over DM_VK_GPL_PREP_MAX their parts were made then: native heap 2.5 GB. It also made
+# all of its memory pools hardware buffers up front (2.2 GB). lmkd ended the game at 129 s, the device's VPN app first. Parts only at draws, pools in chunks when used
+env	DM_VK_GPL_ANNOUNCE=0
+env	DM_VK_ZEROCOPY_LAZY=2
+env	DM_VK_ZC_CHUNK_MB=32
