@@ -31,6 +31,9 @@
 #ifdef __linux__
 #include <sys/resource.h>   // setpriority (ds_lower_prio)
 #include <sys/syscall.h>    // sync_file_range, ioprio_set, gettid
+#if defined(__linux__)
+#include <sys/statfs.h>    // fstatfs: FUSE (ds_fuse)
+#endif
 #endif
 #include "bundle_rec.h"     // the shader bundle's content hash record, written as the bundle downloads (ds_get)
 #ifdef _WIN32
@@ -558,9 +561,22 @@ static void ds_drop(const ds_ctx *c, int fd, int64_t off, int64_t len) {   // pa
     (void)c; (void)fd; (void)off; (void)len;
 #endif
 }
+// A file behind FUSE (an SD card's /storage/XXXX-XXXX on Android 11+: MediaProvider's FUSE over exFAT, f_type 0x65735546) takes sync_file_range without an error and
+// does nothing: the app's FUSE pages are written through at once and the dirty pages are the lower file's, in the daemon's write. Measured on a Retroid Pocket 6
+// downloading Romance of the Three Kingdoms 8 Remake (1.0.1-6, 2026-11-28): Dirty grew by about 13 MB/s to 343 MB in 30 s with "sync_file_range" logged. fdatasync
+// reaches the lower file (FUSE_FSYNC: the daemon fsyncs it), so a piece on FUSE is waited for with it (internal storage's Android/data is f2fs bind-mounted: RANGE)
+static int ds_fuse(const ds_ctx *c, int fd) {
+#if defined(__linux__)
+    struct statfs sf; if (fd < 0 || fstatfs(fd, &sf) || (unsigned long)sf.f_type != 0x65735546ul) return 0;
+    static int said; if (!__atomic_exchange_n(&said, 1, __ATOMIC_ACQ_REL)) DS_LOG(c, "data: the data folder is behind FUSE (an SD card through MediaProvider): its files go to the card with fdatasync at each step (sync_file_range does nothing there)");
+    return 1;
+#else
+    (void)c; (void)fd; return 0;
+#endif
+}
 static void ds_wb_start(ds_wb *w, const ds_wseg *g) {   // a piece's write-out started, not waited for
 #ifdef DS_SFR
-    if (ds_wb_mode(w->c) != DS_WB_RANGE) return;
+    if (ds_wb_mode(w->c) != DS_WB_RANGE || ds_fuse(w->c, g->fd)) return;
     long r; while ((r = syscall(SYS_sync_file_range, (long)g->fd, (long)g->off, (long)g->len, 2L /* SYNC_FILE_RANGE_WRITE */)) && errno == EINTR) {}
     if (r) { int e = errno; if (ds_unsupported(e)) ds_wb_down(w->c, DS_WB_RANGE, DS_WB_SYNC, "sync_file_range", e); else if (!w->err) w->err = e; }
 #else
@@ -569,6 +585,7 @@ static void ds_wb_start(ds_wb *w, const ds_wseg *g) {   // a piece's write-out s
 }
 static void ds_wb_wait(ds_wb *w, const ds_wseg *g) {   // a piece on the card, then out of the page cache
     int64_t t0 = ds_now_ns(); int m = ds_wb_mode(w->c);
+    if (m == DS_WB_RANGE && ds_fuse(w->c, g->fd)) m = DS_WB_SYNC;   // (this piece: fdatasync)
 #ifdef DS_SFR
     if (m == DS_WB_RANGE) {
         long r; while ((r = syscall(SYS_sync_file_range, (long)g->fd, (long)g->off, (long)g->len, 7L /* WAIT_BEFORE | WRITE | WAIT_AFTER */)) && errno == EINTR) {}
