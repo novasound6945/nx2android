@@ -55,6 +55,7 @@ GAME = _game.load()   # the current game profile (DM_GAME, required): source gro
 GROUPS, NOTE = GAME.pairs('shader_groups'), GAME.get('shader_note')
 LOOSE_MONO = tuple(GAME.words('shader_loose_monolith', ''))   # extensions of loose Monolith files that carry HCPS shader archives (Xenoblade Chronicles: Definitive Edition: .wishp .wismt .wismda .wiefb .wimdo); empty: none are scanned
 OCTANE = GAME.get('shader_octane', 'off') == 'on'   # Octane zips are read (octane_members / octane_shaders; Toy Story 3 Complete Edition); off: such files go the way they always did
+REFLECT = GAME.get('shader_glslc_reflection', 'off') == 'on'   # GLSLC outputs' reflection sections give texture types (glslc_reflection; ROMANCE OF THE THREE KINGDOMS XIV with Power Up Kit); off: no "tex" answers are generated, as before
 # The sources are what the game files hold, with no profile switch: GLSLC outputs in main (glslc_shaders), the outputs the game compiles at run time when a capture is there (DM_GLSLC_CAPTURE,
 # hle_glslc.c), the shader code archives of Unreal paks once decoded on the Mac (uepak.py, DM_OODLE_JOB, hle_oodle.c); the NSP script decides from the files which of the last two to make
 
@@ -274,6 +275,90 @@ def glslc_program(d, h, size, label):
     if len(secs) < 2 or len(set(sts)) < len(sts) or any(not st or check(label, st, ctl, code) for st, (ctl, code) in zip(sts, secs)): return []
     return [(f'{label}#GLSLC@{h:#x}#var', st, ctl, code) for st, (ctl, code) in zip(sts, secs)]
 
+# GLSLC's reflection section (section type 3), read for a profile with shader_glslc_reflection on (game.tsv; ROMANCE OF THE THREE KINGDOMS XIV with Power Up Kit), so no other game's
+# tables change. The layout, from the data (not from the SDK header) of every output of that game's 1.0.10 (140,742 outputs in system.rdb.bin / .bin14 and main, output versions
+# 0x1d.2 and 0x15.0x22: 55,383 keys) and ROMANCE OF THE THREE KINGDOMS 8 REMAKE's 1.0.1 (78,953 outputs, 59,363 keys); each had exactly one such section and all passed the checks below.
+#   Its section header (output +0x90 + 0x90 i, the common {u32 size, u32 data offset, u32 type} then 32 bytes of zeros) goes on at +0x2c with (u32 count, u32 offset from the section's data)
+#   pairs: +0x2c / +0x30 uniform blocks (0x6c-byte records, the first at +4), +0x34 / +0x38 uniforms (0xa4 bytes each), +0x3c / +0x40 program inputs and +0x44 / +0x48 outputs (0x5c each),
+#   +0x4c / +0x50 storage blocks, +0x54 / +0x58 buffer variables, +0x5c / +0x60 one more list (transform feedback varyings? filled only in 4 geometry shaders), +0x64 string pool length,
+#   +0x68 string pool offset (the last region: it ends every section), +0x6c the offset of a 0x108-byte block right before the pool (zeros but in compute shaders), then three (0, offset)
+#   pairs. The blocks, uniforms and inputs follow each other directly, which is what tells a layout of another GLSLC version: a section that fails that is left unread (no answers).
+#   The data starts with u32 0x19292919.
+#   A uniform: +0x00 u32 name offset in the pool, +0x04 u32 name length with its NUL (+0x08: 32 bytes of zeros), +0x28 u32 type (GLSLC's own numbers, not GL's enums), +0x2c i32 uniform
+#   block (-1: none, the opaque types), +0x30 i32 offset in the block, +0x34 u32 array length, +0x38 / +0x3c array / matrix stride, +0x44 u32 the stages that reference it (bit per NVN
+#   stage), +0x48 i32 ×6 its binding in each NVN stage (vertex, fragment, geometry, tess control, tess evaluation, compute; -1 where it is not bound), +0x60 u32 kind (0 a block member,
+#   1 a sampler, 2 an image). The binding of stage s is the texture slot that stage's code reads (the translator's QuerySamplerType slot): 49d506647491f861's tZoneIDIBuffer (type
+#   0x64) has fragment binding 15, and slot 15 is where the device bound a texture buffer; images (kind 2) number their bindings apart (4675ea0dbfbc7bdc: image g_RwExposureScale and
+#   sampler g_sHistogram both binding 0), so they answer no texture slot. In every section the bound stages were exactly the referenced ones, and only samplers of array length 1 appeared.
+GLSLC_REFL = 0x19292919
+# The sampler types seen, with the translator's answer; each checked against the texture reads of the same slots in both games' Android bundles (the dims the instructions encode;
+# the buffer types also against the descriptors the device found bound): 0x43 sampler2D (sDepth, sNMap: 2D reads), 0x44 sampler3D (sVolumetricFogMap: 3D), 0x45 samplerCube (sAmbSpc: cube), 0x47 sampler2DShadow (sShadow: 2D),
+# 0x49 sampler2DArray (sMMArray, sGBuf1: 2D array), 0x4b sampler2DArrayShadow (sSslShadow: 2D array), 0x4f samplerBuffer (tCllLightAttributes, tPntLights), 0x5a an integer samplerBuffer
+# (_permutation_table), 0x64 the other integer samplerBuffer (tCllLightIndices, tZoneIDIBuffer), 0x5d an integer sampler2D (texStencil, sPrmSwi: 2D), 0x87 samplerCubeArray (sLclAmbSpc:
+# cube array), 0x8a samplerCubeArrayShadow (sSplShadow: cube array). The three buffer types are the 1D integer fetches the translator read as 2D rows for want of an answer (res fetch1d,
+# 179,398 slot reads in 29,608 shaders of that game), and the device found a texture buffer bound at each one it reported (shader_facts_manual.tsv). The ordering suggests 0x42 / 0x46 / 0x48 / 0x4a for the
+# 1D, 1D shadow, 1D array and 1D array shadow samplers, but no game file here has one: a type not listed is counted as unknown in the split's summary and left unanswered
+GLSLC_SAMPLER = {0x43: '2d', 0x44: '3d', 0x45: 'cube', 0x47: '2d', 0x49: '2darray', 0x4b: '2darray', 0x4f: 'buffer', 0x5a: 'buffer', 0x5d: '2d', 0x64: 'buffer',
+                 0x87: 'cubearray', 0x8a: 'cubearray'}
+
+def glslc_reflection(d, h, size, stats=None):
+    """The texture types the reflection section of the GLSLC output at h gives each stage's sampler slots: {stage: {slot: answer}} (NV_STAGES names; a stage with no sampler is absent),
+    or None when the output has no reflection section or its layout is not the one above. stats (a Counter) counts 'unread' sections and 'unknown type 0x..' samplers"""
+    n = struct.unpack_from('<I', d, h + 0x4c)[0]
+    if not 0 < n <= 16 or h + 0x90 * (n + 1) > len(d): return None
+    refl = [w for w in (struct.unpack_from('<36I', d, h + 0x90 + 0x90 * i) for i in range(n)) if w[2] == 3]
+    if not refl: return None
+    w = refl[0]; ssz, soff = w[0], w[1]
+    nblk, oblk, nuni, ouni, nin, oin = w[11:17]; npool, opool = w[25], w[26]
+    s = h + soff
+    ok = (len(refl) == 1 and soff + ssz <= size and s + ssz <= len(d) and ssz >= 4 and struct.unpack_from('<I', d, s)[0] == GLSLC_REFL
+          and oblk == 4 and oblk + 0x6c * nblk == ouni and ouni + 0xa4 * nuni == oin and oin <= ssz and opool + npool <= ssz)
+    out = {}
+    for i in range(nuni if ok else 0):
+        u = s + ouni + 0xa4 * i
+        no, nl = struct.unpack_from('<2I', d, u)
+        if not 0 < nl <= npool - no or d[s + opool + no + nl - 1] != 0: ok = False; break
+        typ, blk = struct.unpack_from('<Ii', d, u + 0x28); count = struct.unpack_from('<I', d, u + 0x34)[0]; binds = struct.unpack_from('<6i', d, u + 0x48)
+        if blk != -1 or struct.unpack_from('<I', d, u + 0x60)[0] != 1: continue   # a block member or an image
+        t = GLSLC_SAMPLER.get(typ)
+        if t is None:
+            if stats is not None: stats[f'unknown type {typ:#x}'] += 1
+            continue
+        for st, b in zip(NV_STAGES, binds):
+            # an array takes consecutive bindings (GLSL's rule; no game file here has one)
+            for slot in range(b, b + max(count, 1)) if b >= 0 else ():
+                if out.setdefault(st, {}).setdefault(slot, t) != t: ok = False
+    if not ok:
+        if stats is not None: stats['unread'] += 1
+        return None
+    return out
+
+# The texture answers the GLSLC outputs read in this process gave so far (glslc_note): key → {slot: answer}, the (key, slot)s two outputs of one key answered differently (left
+# unanswered), and the Counter of glslc_reflection's stats. scan_file hands them to main with its result (GLSLC_TEX_JOB), and main merges them the same way (tex_merge)
+GLSLC_TEX, GLSLC_TEX_BAD, GLSLC_TEX_STATS = {}, set(), collections.Counter()
+GLSLC_TEX_JOB = 'GLSLC reflection'   # scan_file's extra: (GLSLC_TEX, GLSLC_TEX_BAD, GLSLC_TEX_STATS) of the job
+
+def tex_merge(store, bad, key, tex):
+    """Adds one output's answers for key into store; a slot answered two ways is dropped and put in bad (the result does not depend on the order outputs are read in)"""
+    cur = store.setdefault(key, {})
+    for slot, t in tex.items():
+        if (key, slot) in bad: continue
+        if cur.setdefault(slot, t) != t: del cur[slot]; bad.add((key, slot))
+
+def glslc_note(d, h, size, entries):
+    """With shader_glslc_reflection on: the answers of the output at h for each of its shaders (entries, as glslc_shaders returns them), into GLSLC_TEX"""
+    if not REFLECT or not entries: return
+    refl = glslc_reflection(d, h, size, GLSLC_TEX_STATS)
+    GLSLC_TEX_STATS['outputs' if refl is not None else 'outputs without a readable reflection'] += 1
+    for where, st, ctl, code in entries:
+        if refl and refl.get(st): tex_merge(GLSLC_TEX, GLSLC_TEX_BAD, skey(ctl, code), refl[st])
+
+def glslc_take():
+    """This process's GLSLC_TEX, GLSLC_TEX_BAD and GLSLC_TEX_STATS, emptied"""
+    r = (dict(GLSLC_TEX), set(GLSLC_TEX_BAD), collections.Counter(GLSLC_TEX_STATS))
+    GLSLC_TEX.clear(); GLSLC_TEX_BAD.clear(); GLSLC_TEX_STATS.clear()
+    return r
+
 def glslc_shaders(d, label, need=True):
     """GLSLC compiler outputs (838 in 13 Sentinels' main read-only segment, one stage each): from the magic 0x19866891, +0x44 = the whole output's length; an output of one stage holds exactly one control section with the code area right after it (control +0x20 = control length),
     one of several stages is read by its section headers (glslc_program).
@@ -292,7 +377,7 @@ def glslc_shaders(d, label, need=True):
         c = d.find(CTL_MAGIC, h, h + size) if 0x760 < size <= len(d) - h else -1
         if c < 0: continue
         if d.find(CTL_MAGIC, c + 4, h + size) >= 0:
-            out += glslc_program(d, h, size, label); continue
+            prog = glslc_program(d, h, size, label); glslc_note(d, h, size, prog); out += prog; continue
         # the found control magic may end the block short of its own header
         if c + 0x708 > len(d): continue
         nctl, ncode = struct.unpack_from('<I', d, c + 0x20)[0], struct.unpack_from('<I', d, c + 0x704)[0]
@@ -313,7 +398,7 @@ def glslc_shaders(d, label, need=True):
             # (ece8145773ee095d, aecb69afbb394ff9) the game never asks for; the second did not translate (its decode ran off the end), and the game's own two came only as run-time captures
             (sctl, scode), = sec; sst = glslc_stage(sctl, scode)
             if sst and not check(label, sst, sctl, scode): ctl, code, st = sctl, scode, sst
-        out.append((f'{label}#GLSLC@{h:#x}', st, ctl, code))
+        out.append((f'{label}#GLSLC@{h:#x}', st, ctl, code)); glslc_note(d, h, size, out[-1:])
     if not out and need: red(f'{label}: no GLSLC output')
     return out
 
@@ -2008,7 +2093,14 @@ def mvgl_nvn_shaders(path, label):
 
 
 def scan_file(args):
-    """→ (relative path, {key: …}, pairs, extra); extra = this file's Unity type trees, or 'defer' (no type tree, scanned again in the second pass)"""
+    """→ (relative path, {key: …}, pairs, extra); extra = this file's Unity type trees, or 'defer' (no type tree, scanned again in the second pass). With shader_glslc_reflection on,
+    a dict extra also holds the job's GLSLC answers under GLSLC_TEX_JOB (glslc_take), which main takes out before it reads the type trees"""
+    glslc_take()   # a forked worker starts with what the parent had read
+    rel, uniq, pr, extra = scan_one(args)
+    if REFLECT and isinstance(extra, dict): extra = {**extra, GLSLC_TEX_JOB: glslc_take()}
+    return rel, uniq, pr, extra
+
+def scan_one(args):
     path, rel = args[:2]
     stem, ext = os.path.splitext(path)
     if ext in ('.data', '.patch', '.debug', '.nxpc') and os.path.exists(stem + '.dict'): return rel, {}, set(), {}   # read through its Next Level Games index (nlg_shaders)
@@ -2177,7 +2269,7 @@ def main():
             try: common = unityfs.common_strings(img)
             except ValueError: common = None   # not a Unity game
         main_label = 'main' + ('@' + tag if tag else '')
-        found = []; scan_blob(img, main_label, found)
+        glslc_take(); found = []; scan_blob(img, main_label, found)
         found += glslc_shaders(img, main_label, need=False)
         found += embedded_nx_shaders(img, main_label)
         found += raw_shaders(img, main_label, {c for _, _, c, _ in found})
@@ -2194,7 +2286,7 @@ def main():
         # ... unless the paks have no archive and keep the shaders inline (Unreal Engine 4.27, The War of Genesis: Remnants of Gray: uepak.inline_only), which ue_inline_jobs reads below
         if not names and uepak.unreal_paks(romfs, legacy=False) and not uepak.inline_only(romfs): red(f'the RomFS has Unreal paks, but there are no decoded shader code archives in {ued} (the NSP script writes them)')
         for nm in names: found += ue_shaders(open(os.path.join(ued, nm), 'rb').read(), f'/ue_shaders/{nm}')
-        results.append(('main', {skey(c, k): (w, s, c, k) for w, s, c, k in found}, var_pairs(found), {}))
+        results.append(('main', {skey(c, k): (w, s, c, k) for w, s, c, k in found}, var_pairs(found), {GLSLC_TEX_JOB: glslc_take()} if REFLECT else {}))
     # DLC content (DM_SPLIT_AOC: a folder holding each DLC's RomFS as <index>/, the NSP script's aoc/) can bring shaders of its own: Xenoblade Chronicles 3's Future Redeemed keeps its models,
     # maps and effects in an archive of its own (aoc/4/bf3_dlc04.ard). Scanned like a version's RomFS, under aoc/<index>/
     aoc = os.environ.get('DM_SPLIT_AOC')
@@ -2222,6 +2314,7 @@ def main():
         results += list(ex.map(scan_file, big)) + list(ex.map(scan_file, files, chunksize=16))
     trees, defer = {}, []
     damaged = sorted(x for _, _, _, extra in results if isinstance(extra, dict) for x in extra.pop(UE_DAMAGED, []))   # ue_inline_pak_shaders' skipped files
+    refl_jobs = [extra.pop(GLSLC_TEX_JOB) for _, _, _, extra in results if isinstance(extra, dict) and GLSLC_TEX_JOB in extra]   # each job's GLSLC answers (scan_file)
     if damaged: print(f'[RED] {len(damaged)} file(s) of the Unreal paks did not decode (a damaged extraction?) and were skipped, their shaders missing: {", ".join(damaged)}', flush=True)
     for rel, uniq, pr, extra in results:
         if extra == 'defer': defer.append(rel)
@@ -2232,6 +2325,7 @@ def main():
         for k in unityfs.KNOWN_TREES: trees.setdefault(k, unityfs.known_tree(*k))
         byrel = {r: p for p, r in files}
         with cf.ProcessPoolExecutor(J, initializer=_pool_init, initargs=(common, trees, zdicts)) as ex: again = list(ex.map(scan_file, [(byrel[r], r) for r in defer]))
+        refl_jobs += [extra.pop(GLSLC_TEX_JOB) for _, _, _, extra in again if isinstance(extra, dict) and GLSLC_TEX_JOB in extra]
         for rel, uniq, pr, extra in again:
             if extra == 'defer': red(f'{rel}: Unity serialized file without type trees, and no bundle has a Shader type tree of the same hash to borrow')
         results = [r for r in results if r[3] != 'defer'] + again
@@ -2260,6 +2354,15 @@ def main():
             x, y, z = struct.unpack_from('<3I', ctl, 0x748); sh = struct.unpack_from('<I', ctl, 0x754)[0]
             if not x * y * z: red(f'compute shader {key}: control +0x748 thread group is 0 ({where})')
             facts[key] = {'local': [x, y, z], 'shared': (sh + 15) // 16 * 16}
+    # shader_glslc_reflection: the texture type of every sampler slot the GLSLC reflection binds in the shader's stage (glslc_reflection), all jobs' answers merged with tex_merge:
+    # a slot two outputs of one key answer differently is left unanswered (none in ROMANCE OF THE THREE KINGDOMS XIV with Power Up Kit or 8 REMAKE)
+    tex, tex_bad, tex_stats = {}, set(), collections.Counter()
+    for jt, jb, js in refl_jobs:
+        tex_bad |= jb; tex_stats.update(js)
+        for k, v in jt.items(): tex_merge(tex, tex_bad, k, v)
+    for k, slot in tex_bad: tex.get(k, {}).pop(slot, None)
+    tex = {k: v for k, v in tex.items() if v and k in keys}
+    for k, v in tex.items(): facts[k] = {**facts.get(k, {}), 'tex': {str(slot): t for slot, t in sorted(v.items())}}
     for name, rr in recs.items():
         with open(os.path.join(pkg, name), 'wb') as f: f.write(b''.join(rr))
     with open(mapout, 'w', encoding='utf-8') as f:
@@ -2273,17 +2376,35 @@ def main():
         f.write('package\tindex\tstage\tdm_ctl_sha16\tsource\n')
         for r in rows: f.write('\t'.join(map(str, r)) + '\n')
     # Hand-written facts the machine code cannot give (the profile's shader_facts_manual.tsv, same row format) are merged over the generated ones, so the table stays reproducible
-    manual = GAME.table('shader_facts_manual.tsv')
+    # A manual "tex" overrides the reflection's slot by slot (the other slots keep the reflection's answers); a slot the two answer differently is counted and listed
+    manual = GAME.table('shader_facts_manual.tsv'); same, differ = 0, []
     if os.path.exists(manual):
         for ln in open(manual):
-            if ln.strip() and not ln.startswith('#'): k, v = ln.rstrip('\n').split('\t', 1); facts[k] = {**facts.get(k, {}), **json.loads(v)}
+            if ln.strip() and not ln.startswith('#'):
+                k, v = ln.rstrip('\n').split('\t', 1); m, g = json.loads(v), facts.get(k, {})
+                if k in tex and isinstance(m.get('tex'), dict):   # only with shader_glslc_reflection on (tex is empty otherwise): a profile without it merges as before
+                    for slot, t in m['tex'].items():
+                        r = tex[k].get(int(slot)) if slot.isdigit() else None
+                        if r == t: same += 1
+                        elif r is not None: differ.append(f'{k} slot {slot} {r} → {t}')
+                    m = {**m, 'tex': {**g.get('tex', {}), **m['tex']}}
+                facts[k] = {**g, **m}
     with open(factsout, 'w', encoding='utf-8') as f:
-        f.write('# Answer table for translation queries (generated by dm/gfx/tools/shader_split.py, do not edit): key <TAB> fact JSON. This game has no PC version to pair with: only the thread group / shared memory of compute shaders (taken from the control section); other queries get the translator defaults\n')
+        f.write('# Answer table for translation queries (generated by dm/gfx/tools/shader_split.py, do not edit): key <TAB> fact JSON. This game has no PC version to pair with: only the thread group / shared memory of compute shaders (taken from the control section)'
+                + (", and the texture type of every sampler slot its GLSLC outputs' reflection binds (shader_glslc_reflection)" if REFLECT else '') + '; other queries get the translator defaults\n')
         for k in sorted(facts): f.write(k + '\t' + json.dumps(facts[k], sort_keys=True, separators=(',', ':')) + '\n')
     if pairsout:
         with open(pairsout, 'w', encoding='utf-8') as f:
             f.write('# kind: evidence  vertex / pixel shader pairs within BNSH variations (generated by dm/gfx/tools/shader_split.py, do not edit): vertex key <TAB> pixel key\n')
             for a, b in sorted(pairs): f.write(f'{a}\t{b}\n')
-    print(f'shaders: {len(rows)} (' + ', '.join(f'{STAGE_NAME[s]} {n}' for s, n in sorted(stat.items())) + '); sources ' + ', '.join(f'{g} {n}' for g, n in per_src.most_common()) + f'; compute shader answers {len(facts)} rows' + (f'; variation pairs {len(pairs)}' if pairsout else ''))
+    print(f'shaders: {len(rows)} (' + ', '.join(f'{STAGE_NAME[s]} {n}' for s, n in sorted(stat.items())) + '); sources ' + ', '.join(f'{g} {n}' for g, n in per_src.most_common())
+          + (f'; answer rows {len(facts)}' if REFLECT else f'; compute shader answers {len(facts)} rows') + (f'; variation pairs {len(pairs)}' if pairsout else ''))
+    if REFLECT:
+        by = collections.Counter(t for v in tex.values() for t in v.values())
+        print(f'GLSLC reflection: {tex_stats["outputs"]:,} outputs read, texture types for {len(tex):,} shaders ({sum(by.values()):,} slots: ' + ', '.join(f'{t} {n:,}' for t, n in by.most_common()) + ')'
+              + f'; the manual table agrees on {same} slot(s)' + ''.join(f'; {n:,} {w}' for w, n in sorted(tex_stats.items()) if w not in ('outputs', 'unread') and not w.startswith('unknown')), flush=True)
+        odd = [f'{n:,} reflection section(s) of another layout, unread' for n in [tex_stats['unread']] if n] + [f'{n:,} sampler(s) of {w}' for w, n in sorted(tex_stats.items()) if w.startswith('unknown')] \
+            + [f'{len(tex_bad):,} slot(s) two outputs of one key answer differently, left unanswered'] * bool(tex_bad) + [f'the manual table answers otherwise: {"; ".join(differ)}'] * bool(differ)
+        for x in odd: print(f'[RED] GLSLC reflection: {x}', flush=True)
 
 if __name__ == '__main__': main()

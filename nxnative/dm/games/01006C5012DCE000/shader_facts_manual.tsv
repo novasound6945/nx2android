@@ -1,4 +1,7 @@
 # Hand-written translation facts, merged over the generated rows of shader_facts.tsv by dm/gfx/tools/shader_split.py: key <TAB> facts JSON (same format)
+# Since game.tsv's shader_glslc_reflection the split answers every sampler slot from each GLSLC output's reflection section (shader_split.py glslc_reflection), and a row here
+# overrides it slot by slot. The rows below came first, from the device; the reflection gives each of their 17 slots the same answer (the split's summary counts them), so they
+# stay as the evidence it was checked against.
 # This game has no PC version, so the translator has no texture types. A 1D integer fetch (TLDS 1D.LZ) reads a 1D texture or a texture buffer alike, and only the bound descriptor
 # tells which: without an answer the translator reads it as 2D rows of 16384 texels (res "fetch1d"), which the Android host cannot bind over a buffer, so the shader reads a dummy
 # (zeros). KTGL keeps tables in texture buffers there (Fire Emblem: Three Houses, 010055D009F78000, the same engine: its lighting tables). Each row below answers "buffer" (a texel

@@ -49,6 +49,10 @@ sys_resource	0x0
 # ---- Shader split ----
 shader_groups	/DLC_PATCH/=dlcpatch /0010_SC/=0010sc /0010_TC/=0010tc /0002/=0002 /0004/=0004 /0003/=0003 /0003_SC/=0003sc /0000/=0000 /0001_SC/=0001sc /0001_TC/=0001tc /0003_TC/=0003tc
 shader_note	三國志14 with 威力加強版 shaders
+# Texture types from each GLSLC output's own reflection section (dm/gfx/tools/shader_split.py glslc_reflection), for every sampler slot: the game has no PC version, and the
+# 1D integer fetches of its texture buffers (tCll* in 29,000 pixel shaders, tZoneIDIBuffer, the effects' EffectObjectBuffer and noise tables: 179,398 reads in 29,608 shaders of 1.0.10) had no type,
+# so the translator read them as 2D rows, which a texture buffer bound there does not fit
+shader_glslc_reflection	on
 
 # ---- After the rewrite ----
 # used memory for the current rewritten modules, at least the default 64 MB

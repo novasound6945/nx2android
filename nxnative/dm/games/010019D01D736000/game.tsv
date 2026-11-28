@@ -45,3 +45,7 @@ mem_used	0x5000000
 # ---- Shader split (shader_split.py; KTGL G2S and _DOK containers in the RDB entries, GLSLC outputs in main) ----
 shader_groups	/0002/=rdb
 shader_note	ROMANCE OF THE THREE KINGDOMS 8 REMAKE shaders
+# Texture types from each GLSLC output's own reflection section (dm/gfx/tools/shader_split.py glslc_reflection), as Romance of the Three Kingdoms XIV (01006C5012DCE000, the same
+# KTGL): the same layout and type numbers; 1.0.1's split has 138,100 1D integer fetches, every one a samplerBuffer by its reflection. This profile's committed tables are 1.1.3's
+# and were made without it: a port of 1.1.3 needs them made again
+shader_glslc_reflection	on
