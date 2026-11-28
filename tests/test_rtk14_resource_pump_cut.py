@@ -49,8 +49,11 @@ class ResourcePumpCut(unittest.TestCase):
         self.assertEqual(dis(CAVE_A, self.cuts[CAVE_A][1]), [(CAVE_A, 'ldr', 'x8, [sp, #0x40]'), (CAVE_A + 4, 'cbnz', f'x8, #{PASS:#x}'), (CAVE_A + 8, 'b', f'#{CAVE_B:#x}')])
         self.assertEqual(dis(CAVE_B, self.cuts[CAVE_B][1]), [(CAVE_B, 'mov', 'w0, #0x40000'), (CAVE_B + 4, 'bl', f'#{SLEEP_PLT:#x}'), (CAVE_B + 8, 'b', f'#{PASS:#x}')])
 
-    def test_head_untouched(self):   # the first pass after the light event still yields once, at the loop head (ldr / cbnz / bl YieldThread)
-        for off, (old, _) in self.cuts.items(): self.assertFalse(off < HEAD + 12 and HEAD < off + len(bytes.fromhex(old)), hex(off))
+    def test_head_sleeps(self):   # the loop head's yield (the first pass after each wake) goes to the sleep stub too; its job-context test (ldr / cbnz) stays
+        for off, (old, _) in self.cuts.items(): self.assertFalse(off < HEAD + 8 and HEAD < off + len(bytes.fromhex(old)), hex(off))
+        old, new = self.cuts[HEAD + 8]
+        self.assertEqual(dis(HEAD + 8, old), [(HEAD + 8, 'bl', '#0x1807110')])
+        self.assertEqual(dis(HEAD + 8, new), [(HEAD + 8, 'b', f'#{CAVE_B:#x}')])
 
 
 if __name__ == '__main__':

@@ -15,7 +15,12 @@ CUTS = {
   # no job context, nn::os::SleepThread(0x40000 ns, 262 µs; the pump itself sleeps 1 ms when a load cannot be handed out, main+0x338b94) instead of the yield, then the pass. The first pass
   # after the event still yields once and runs at once, and every pass still handles everything that is pending, so a request made during a session waits at most one such sleep
   # (the host's back-off also sleeps at most 250 µs in a wait that has lasted). A caller with a job context (main+0x33dfcc) never yielded and does not sleep
+  # The loop head's own yield (main+0x338898, the first pass after each wake of the light event) sleeps too since 1.0.10-8: on a Retroid Pocket 6 with only the loop edges
+  # cut the watchdog still counted 38,775 yields a second at the same site (bt main+0x338760), so the thread is woken tens of thousands of times a second (by the waiters'
+  # readiness kicks, main+0x33bb10, which signal while bit 26 says it sleeps) and each wake yielded once. Sleeping there (bit 26 stays set meanwhile, so the waiters
+  # stop signalling) caps the ping-pong at about 3,800 passes a second, each still handling everything pending
   'c00aa2ebf01d3a48500e641e03c7d884': [
+    (0x338898, '1e3a5394', 'd3ffff17', 'resource pump loop head: bl nn::os::YieldThread (PLT main+0x1807110) → b main+0x3387e4 (sleep 262 µs, then the pass)'),
     (0x3387e4, '000000000000000000000000', '8000a052723b53942c000014', 'resource pump loop edge, part 2 (padding): mov w0,#0x40000; bl nn::os::SleepThread (PLT main+0x18075b0); b main+0x33889c (the pass)'),
     (0x338ec4, '61ceff54', '01070054', 'resource pump loop edge: b.ne main+0x338890 (the loop head\'s yield) → b.ne main+0x338fa4 (sleep, then the pass)'),
     (0x338ed4, 'e1cdff54', '81060054', 'resource pump loop edge: b.ne main+0x338890 (the loop head\'s yield) → b.ne main+0x338fa4 (sleep, then the pass)'),
