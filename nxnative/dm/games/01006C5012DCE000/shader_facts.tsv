@@ -45,9 +45,10 @@
 43a3dd66c0591adf	{"local":[8,8,4],"shared":3072}
 4535b9d529a05487	{"local":[64,1,1],"shared":0}
 465f42f005d7ee84	{"local":[32,32,1],"shared":0}
-4675ea0dbfbc7bdc	{"local":[1,1,1],"shared":0}
+4675ea0dbfbc7bdc	{"local":[1,1,1],"shared":0,"tex":{"0":"buffer"}}
 46f34a434fd9af29	{"local":[1,1,1],"shared":0}
 480a80315e20ea18	{"local":[32,32,1],"shared":0}
+49d506647491f861	{"tex":{"15":"buffer"}}
 4b80d80499ead829	{"local":[64,1,1],"shared":512}
 4bce5e3ce382dd03	{"local":[8,8,4],"shared":3072}
 4e2fcca5693cde43	{"local":[8,8,1],"shared":256}
@@ -62,7 +63,7 @@
 54057793e81957ff	{"local":[64,1,1],"shared":1024}
 546917b5465e6a78	{"local":[8,8,4],"shared":0}
 56f48ade7f28be21	{"local":[64,1,1],"shared":512}
-5c64b1c5a62009d4	{"local":[64,1,1],"shared":4656}
+5c64b1c5a62009d4	{"local":[64,1,1],"shared":4656,"tex":{"0":"buffer","29":"buffer"}}
 614f9925935367de	{"local":[8,8,4],"shared":0}
 61a107dfe9713d67	{"local":[64,1,1],"shared":1024}
 61fba490af28b4a9	{"local":[64,1,1],"shared":512}
@@ -73,6 +74,7 @@
 65f0edab99d18f7a	{"local":[64,1,1],"shared":4144}
 66c64e1ca212cfc3	{"local":[32,32,1],"shared":0}
 687fe201b74def15	{"local":[64,1,1],"shared":1024}
+68808b2f9ec5a625	{"tex":{"17":"buffer","18":"buffer"}}
 69dbe114e3afb3c8	{"local":[8,8,4],"shared":3072}
 6a63b2c811704c90	{"local":[64,1,1],"shared":512}
 6f1093ef9052ccf4	{"local":[64,1,1],"shared":0}
@@ -80,7 +82,7 @@
 72219ab900dac2d9	{"local":[8,8,1],"shared":0}
 72eb60fc10c9d8ca	{"local":[8,8,4],"shared":0}
 72f8d532184b463f	{"local":[64,1,1],"shared":608}
-7463cde4b54fb4f9	{"local":[64,1,1],"shared":304}
+7463cde4b54fb4f9	{"local":[64,1,1],"shared":304,"tex":{"0":"buffer"}}
 74d961c886cbddd0	{"local":[352,1,1],"shared":2816}
 7537e420eaeaba2f	{"local":[32,32,1],"shared":0}
 7546965c625a4562	{"local":[8,8,4],"shared":0}
@@ -110,7 +112,7 @@
 978f7f82764aea91	{"local":[32,32,1],"shared":0}
 98f8d7fe6b66c319	{"local":[16,16,1],"shared":0}
 9d67410a968770a3	{"local":[32,32,1],"shared":20480}
-9d78a61d385f40e5	{"local":[64,1,1],"shared":4656}
+9d78a61d385f40e5	{"local":[64,1,1],"shared":4656,"tex":{"0":"buffer","29":"buffer","30":"buffer","31":"buffer"}}
 a15e2b2fb8316a4b	{"local":[16,16,1],"shared":0}
 a2fa4c6fa668e692	{"local":[1,1,1],"shared":0}
 a643501a44577519	{"local":[8,8,4],"shared":4112}
@@ -118,13 +120,13 @@ a64603cd24a34bb1	{"local":[8,8,4],"shared":0}
 a7e3d550777c6a4a	{"local":[1,1,1],"shared":0}
 a8516378f6a85e51	{"local":[64,1,1],"shared":512}
 a893a5a27841d079	{"local":[8,8,4],"shared":0}
-a8adc849259439aa	{"local":[64,1,1],"shared":304}
+a8adc849259439aa	{"local":[64,1,1],"shared":304,"tex":{"0":"buffer","29":"buffer","30":"buffer"}}
 aa3a9c0a0b4c58d4	{"local":[512,1,1],"shared":16}
 ab4f38c8cf3c0292	{"local":[8,8,1],"shared":0}
 ab5c5ea0800bc4fe	{"local":[512,1,1],"shared":16}
 ac2fcee174dd4287	{"local":[512,1,1],"shared":16}
 ad4c9d390e529d6f	{"local":[512,1,1],"shared":16}
-afe3b29178c63f21	{"local":[64,1,1],"shared":2048}
+afe3b29178c63f21	{"local":[64,1,1],"shared":2048,"tex":{"0":"buffer","1":"buffer"}}
 b4342264984877cf	{"local":[8,8,4],"shared":5120}
 b4bca9ee390389ed	{"local":[8,8,4],"shared":0}
 b56ee000ac74649b	{"local":[64,1,1],"shared":512}
@@ -149,6 +151,7 @@ c63989ba34930b09	{"local":[64,1,1],"shared":304}
 c76fd987c415a944	{"local":[8,8,4],"shared":0}
 c79b6a2c3ff269f6	{"local":[8,8,1],"shared":2816}
 c80fd36a8cc4bf85	{"local":[8,8,4],"shared":0}
+c856b6933201b4e2	{"tex":{"15":"buffer"}}
 c88fd93875025fb7	{"local":[64,1,1],"shared":2048}
 c96707a5d4ba9499	{"local":[64,1,1],"shared":512}
 c9adaa815b2f9f3f	{"local":[8,8,4],"shared":0}

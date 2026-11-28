@@ -17,7 +17,7 @@ The profile sets these for you (`android.tsv`); a player changes the pause menu 
 |---|---|
 | `DM_VK_GPL_ANNOUNCE=0` | 0 = a big bundle's shader parts are made only when a draw needs them, not when the game sets a program's shaders (fewer parts and less SPIR-V kept for an … |
 | `DM_VK_ZEROCOPY_LAZY=2` | which zero-copy pools get their buffer only when the GPU first uses them (vk_pool_of, pool_back: a slab's slot or a kept buffer as at creation; until then the … |
-| `DM_VK_ZC_CHUNK_MB=32` | the chunk size in MB that a memory pool over it is cut into (unset: 256 MB, or the largest of 128 / 64 / 32 MB that this gralloc takes when it refuses 256 MB, … |
+| `DM_VK_ZC_CHUNK_MB=128` | the chunk size in MB that a memory pool over it is cut into (unset: 256 MB, or the largest of 128 / 64 / 32 MB that this gralloc takes when it refuses 256 MB, … |
 
 Read the profile's porting log in the comment header of [`android.tsv`](android.tsv). Back to the [games list](../../../../README.md#games).
 <!-- end of the game facts -->

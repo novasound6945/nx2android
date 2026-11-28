@@ -1,0 +1,30 @@
+# Hand-written translation facts, merged over the generated rows of shader_facts.tsv by dm/gfx/tools/shader_split.py: key <TAB> facts JSON (same format)
+# This game has no PC version, so the translator has no texture types. A 1D integer fetch (TLDS 1D.LZ) reads a 1D texture or a texture buffer alike, and only the bound descriptor
+# tells which: without an answer the translator reads it as 2D rows of 16384 texels (res "fetch1d"), which the Android host cannot bind over a buffer, so the shader reads a dummy
+# (zeros). KTGL keeps tables in texture buffers there (Fire Emblem: Three Houses, 010055D009F78000, the same engine: its lighting tables). Each row below answers "buffer" (a texel
+# buffer) for exactly the slots where the host saw a texture buffer bound and logged "reads texture slot N as 2D rows ... a texture buffer is bound there" (a Retroid Pocket 6
+# run of 1.0.10); slots of the same shaders it did not report are left as they are. The host logs a red line for a slot
+# answered "buffer" that meets an image, and for a 2D-rows slot that meets a texture buffer (gfx_vk_exec_descriptors.inc), with the row to add.
+# Not answerable here: vertex shader ae839f0c53f1f54c (vs_0002 index 1729) reads slots 8 and 9 with TEXS 3D.LZ, a 3D type the instruction itself encodes (the translator asks no
+# question for it, so a "tex" answer changes nothing), while the game binds 8x8 RGBA8 2D textures in slot 9 (the host's "does not fit the declared image (dimension 2 ...)" line,
+# a 3D dummy instead). Both samples feed only gl_Position (a world-space volume lookup), none of the shader's outputs to the pixel shader.
+# afe3b29178c63f21 (cs_0002 index 35, system.rdb IDRK@0x2891a5, compute 64x1x1): slot 0, and slot 1 once a later run (1.0.10-4) reported it too
+afe3b29178c63f21	{"tex":{"0":"buffer","1":"buffer"}}
+# 68808b2f9ec5a625 (ps_0002 index 29384, system.rdb IDRK@0x474c8f0, pixel, with a cube map in slot 2): slots 17 and 18 (29,000 of the game's pixel shaders read slots 16-21 this way)
+68808b2f9ec5a625	{"tex":{"17":"buffer","18":"buffer"}}
+# 4675ea0dbfbc7bdc (cs_0002 index 143, system.rdb IDRK@0xe0021, compute 1x1x1, writes an R32Uint image): slot 0
+4675ea0dbfbc7bdc	{"tex":{"0":"buffer"}}
+# 49d506647491f861 (ps_0002 index 43649, system.rdb.bin14 IDRK@0x1870d941, pixel, a 2D texture in slot 0, drawn with the attribute-less vertex shader 0fb3de4d328cd68b): slot 15,
+# reported when the campaign map first drew (the map's faction banners and the squares before town names were plain white in that run). c856b6933201b4e2 (ps_0002 index 23787,
+# system.rdb.bin IDRK@0x2e434472) has the same bindings (slot 0 2D, slot 15 read the same way) and is the only other shader in the bundle that reads slot 15 so: answered alike.
+49d506647491f861	{"tex":{"15":"buffer"}}
+c856b6933201b4e2	{"tex":{"15":"buffer"}}
+# Compute shaders in main (cs_main.bin; 64x1x1), reported by a later run of 1.0.10-4 on the campaign map (a Retroid Pocket 6, 2026-11-28), each for exactly the slots it named:
+# 5c64b1c5a62009d4 (index 1): slots 0 and 29
+5c64b1c5a62009d4	{"tex":{"0":"buffer","29":"buffer"}}
+# 7463cde4b54fb4f9 (index 12): slot 0
+7463cde4b54fb4f9	{"tex":{"0":"buffer"}}
+# 9d78a61d385f40e5 (index 9): slots 0, 29, 30 and 31
+9d78a61d385f40e5	{"tex":{"0":"buffer","29":"buffer","30":"buffer","31":"buffer"}}
+# a8adc849259439aa (index 6): slots 0, 29 and 30
+a8adc849259439aa	{"tex":{"0":"buffer","29":"buffer","30":"buffer"}}

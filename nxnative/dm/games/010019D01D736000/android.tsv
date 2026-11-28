@@ -8,4 +8,5 @@ orientation	landscape
 # all of its memory pools hardware buffers up front (2.2 GB). lmkd ended the game at 129 s, the device's VPN app first. Parts only at draws, pools in chunks when used
 env	DM_VK_GPL_ANNOUNCE=0
 env	DM_VK_ZEROCOPY_LAZY=2
-env	DM_VK_ZC_CHUNK_MB=32
+# 128 MB chunks as Romance of the Three Kingdoms XIV (01006C5012DCE000, the same KTGL): with 32 a range its campaign map read every frame crossed a chunk's end and got no buffer
+env	DM_VK_ZC_CHUNK_MB=128

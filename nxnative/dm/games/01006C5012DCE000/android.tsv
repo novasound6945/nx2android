@@ -24,4 +24,7 @@ orientation	landscape
 # all of its memory pools hardware buffers up front (2.2 GB). lmkd ended the game at 129 s, the device's VPN app first. Parts only at draws, pools in chunks when used
 env	DM_VK_GPL_ANNOUNCE=0
 env	DM_VK_ZEROCOPY_LAZY=2
-env	DM_VK_ZC_CHUNK_MB=32
+# Chunks of 128 MB, not 32: with 32 a 4 MB range the campaign map reads every frame (0x7979017900 +0x400000, in the 330 MB pool at 0x797531f000) crossed a chunk's end,
+# pool_find gave it no buffer ("ranges across two chunks ... no buffer for them", 65,536+ in a run), and the small markers before the towns' names were plain white
+# instead of their owner's colour. 128: none of those lines, the markers coloured, MemAvailable about 1.9 GB on the map instead of 2.4 (Retroid Pocket 6, 1.0.10-4)
+env	DM_VK_ZC_CHUNK_MB=128
