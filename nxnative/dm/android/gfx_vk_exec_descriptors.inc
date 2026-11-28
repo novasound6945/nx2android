@@ -547,6 +547,39 @@ static memo_slots_t *memo_slots(const set_memo_t *m, int make) {
     if (g_rmemo && off < sizeof *g_rmemo * RMEMO) return &g_memo_slots[off / sizeof *g_rmemo];
     return NULL;
 }
+// A texel buffer binding's view (stage_set) and *num its texel class for the shader variants (gfx_vk_shader.c spv_int_images; 0 float, 1 uint, 2 sint): a buffer
+// texture's own view over its pool (vk_tbuf_view_f), a 1D or 2D texture's row 0 of level 0 through its copy in a buffer of its own (gfx_vk_tex.c "texel buffer reads of 1D
+// and 2D textures"; DM_VK_TBUF_2D_COPY), or VK_NULL_HANDLE, for which the caller binds the dummy (zeros)
+static VkBufferView tbuf_desc_for(int st, const dmsv_bind *b, uint64_t h, int *num) {
+    const view_t *v = NULL; const tex_t *t = NULL; int tid = (int)(h & 0xfffff); *num = 0;
+    if (tid && !vk_tex_by_id(tid, &v, &t)) t = NULL;
+    int buf = t && t->d.target == NVN_TEXTURE_TARGET_BUFFER;
+    int tbf = buf && vk_tbuf_float(t) && !img_fmt_cls(b->fmt);   // (a binding that declares an integer format keeps the integer view)
+    VkBufferView bv = buf ? vk_tbuf_view_f(t, b->kind == RK_IMG_TBUF, tbf) : VK_NULL_HANDLE;
+    if (bv) *num = tbf ? 0 : view_num(t, NULL);
+    // another texture under a sampled texel buffer binding (a storage one's writes would go to the copy): a 1D or 2D one's row 0, as the Switch most likely reads it
+    const char *why = NULL;
+    if (t && !buf && b->kind != RK_IMG_TBUF && g_tbuf2d_copy) {
+        uint64_t made = g_tb2d_made, binds = g_tb2d_binds;
+        bv = vk_tbuf_view_2d(t, v, !img_fmt_cls(b->fmt), num, &why);
+        if (g_tb2d_made != made && bv) { static int n; if (n++ < 16)
+            VKLOG("shader %016llx binding %d (slot %d) reads texture id %d (nvn format %#x target %d %ux%u) as a texel buffer: it reads a copy of its row 0 of level 0 (%u texels, then zeros; a %s view; %llu copies made)",
+                  S.sh[st] ? (unsigned long long)S.sh[st]->key : 0ull, (int)b->binding, (int)b->reg, tid, t->d.format, t->d.target, t->d.width, t->d.height, t->d.width,
+                  *num == 1 ? "uint" : *num == 2 ? "int" : "float", (unsigned long long)g_tb2d_made); }
+        if (g_tb2d_binds != binds && !(g_tb2d_binds & (g_tb2d_binds - 1)))
+            VKLOG("texel buffer bindings over 1D and 2D textures: %llu reads of their row copies, %llu copies made, %llu copies into them recorded", (unsigned long long)g_tb2d_binds, (unsigned long long)g_tb2d_made, (unsigned long long)g_tb2d_copies);
+    }
+    if ((g_tracing && g_x_tracepass >= 0) || (st == 5 && g_x_tracepass == -2)) VKLOG("  texel buffer binding %d (kind %d, cbuf %d +%d): handle %#llx → %s format %#x, %u elements at %#llx%s", b->binding, b->kind, b->reg, b->off,
+        (unsigned long long)h, t ? "texture" : "no texture", t ? t->d.format : 0, t ? t->d.width : 0, t ? (unsigned long long)(uintptr_t)t->mem : 0ull, bv ? (buf ? "" : " (its row 0, copied)") : " (the dummy: zeros)");
+    if (!bv && t && !buf && b->kind == RK_TBUF) {   // a "buffer" answer (the profile's facts, or the game's own reflection) that met an image the row copy does not take
+        static uint64_t seen[64]; static int ns; uint64_t key = S.sh[st] ? S.sh[st]->key : 0, id = key ^ (uint64_t)(uint16_t)b->reg << 48; int dup = 0;
+        for (int j = 0; j < ns; j++) dup |= seen[j] == id;
+        if (!dup && ns < 64) { seen[ns++] = id;
+            LOG("[RED] [vk] shader %016llx reads texture slot %d as a texel buffer (the answer table says buffer) but a texture of target %d is bound there: it reads zeros%s%s%s",
+                (unsigned long long)key, (int)b->reg, (int)t->d.target, why ? " (no row copy of it: " : "", why ? why : "", why ? ")" : ""); }
+    }
+    return bv;
+}
 // The descriptors that come from the stage's slots (images, samplers, texel buffers, storage buffers), hashed apart from the uniform buffers: a memo hit must give these
 // exactly, while a uniform buffer or driver segment may be an equal copy in another buffer (the verify mode, DM_VK_X_SETVERIFY, tells the two apart)
 static uint64_t slot_desc_hash(const VkWriteDescriptorSet *w, uint32_t nw) {
@@ -733,20 +766,9 @@ static VkDescriptorSet stage_set(int st, vkshader_t *s, uint32_t *dofs, VkDescri
         case RK_TBUF: case RK_TBUF_UBO: case RK_IMG_TBUF: {
             if (nbv >= sizeof bv / sizeof *bv) die("[RED] [vk] texel buffer descriptor exceeds capacity");
             uint64_t h = b->kind == RK_TBUF ? vk_tex_slot_handle(S.tex[st], S.img[st], (unsigned)b->reg) : b->kind == RK_IMG_TBUF ? (b->reg >= 0 && b->reg < 32 ? S.img[st][b->reg] : 0) : mem_handle(ubo_word(st, b->reg, b->off));
-            const view_t *v; const tex_t *t = NULL; int tid = (int)(h & 0xfffff);
-            int tbf = tid && vk_tex_by_id(tid, &v, &t) && t && t->d.target == NVN_TEXTURE_TARGET_BUFFER && vk_tbuf_float(t) && !img_fmt_cls(b->fmt);   // (a binding that declares an integer format keeps the integer view)
-            bv[nbv] = tid && vk_tex_by_id(tid, &v, &t) && t && t->d.target == NVN_TEXTURE_TARGET_BUFFER ? vk_tbuf_view_f(t, b->kind == RK_IMG_TBUF, tbf) : VK_NULL_HANDLE;
-            if ((g_tracing && g_x_tracepass >= 0) || (st == 5 && g_x_tracepass == -2)) VKLOG("  texel buffer binding %d (kind %d, cbuf %d +%d): handle %#llx → %s format %#x, %u elements at %#llx%s", b->binding, b->kind, b->reg, b->off,
-                (unsigned long long)h, t ? "texture" : "no texture", t ? t->d.format : 0, t ? t->d.width : 0, t ? (unsigned long long)(uintptr_t)t->mem : 0ull, bv[nbv] ? "" : " (the dummy: zeros)");
-            if (!bv[nbv] && t && t->d.target != NVN_TEXTURE_TARGET_BUFFER && b->kind == RK_TBUF) {   // a profile's "buffer" answer (shader_facts_manual.tsv) that met an image: the answer is wrong
-                static uint64_t seen[64]; static int ns; uint64_t key = S.sh[st] ? S.sh[st]->key : 0, id = key ^ (uint64_t)(uint16_t)b->reg << 48; int dup = 0;
-                for (int j = 0; j < ns; j++) dup |= seen[j] == id;
-                if (!dup && ns < 64) { seen[ns++] = id;
-                    LOG("[RED] [vk] shader %016llx reads texture slot %d as a texel buffer (the answer table says buffer) but a texture of target %d is bound there: it reads zeros",
-                        (unsigned long long)key, (int)b->reg, (int)t->d.target); }
-            }
+            int num = 0; bv[nbv] = tbuf_desc_for(st, b, h, &num);
             if (!bv[nbv]) bv[nbv] = vk_dummy_tbuf(b->kind == RK_IMG_TBUF);
-            else if (i < 64) { int num = tbf ? 0 : view_num(t, NULL); if (num == 1) g_num_um |= 1ull << i; else if (num == 2) g_num_im |= 1ull << i; }   // texel buffers read and write their words alike (storage ones too: gfx_vk_shader.c spv_int_images)
+            else if (i < 64) { if (num == 1) g_num_um |= 1ull << i; else if (num == 2) g_num_im |= 1ull << i; }   // texel buffers read and write their words alike (storage ones too: gfx_vk_shader.c spv_int_images)
             wr->pTexelBufferView = &bv[nbv++]; wr->descriptorType = b->kind == RK_IMG_TBUF ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER; nw++;
             continue; }
         default: {   // unknown: the descriptor type it was declared with, filled with what reads zero

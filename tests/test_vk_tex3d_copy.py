@@ -91,6 +91,8 @@ static VkImage freed_img[64]; static int nfreed_img; static VkImageView freed_vi
 static void vk_defer_free_image(VkImage i, VkDeviceMemory m) { (void)m; freed_img[nfreed_img++] = i; }
 static void vk_defer_free_image_sub(VkImage i, void *sub) { (void)sub; freed_img[nfreed_img++] = i; }
 static void vk_defer_free_view(VkImageView v) { freed_view[nfreed_view++] = v; }
+static void vk_defer_free_bview(VkBufferView v) { (void)v; assert(!"no texel buffer row copy in this harness (img_drop: tb2d_drop)"); }
+static void vk_defer_free_buffer(VkBuffer b, VkDeviceMemory m) { (void)b; (void)m; assert(!"no texel buffer row copy in this harness (img_drop: tb2d_drop)"); }
 static void vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice p, VkFormat f, VkFormatProperties *o) { (void)p; (void)f; *o = (VkFormatProperties){.optimalTilingFeatures = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT}; }
 static VkImageViewCreateInfo last_view; static int nview;
 static VkResult vkCreateImageView(VkDevice d, const VkImageViewCreateInfo *ci, const VkAllocationCallbacks *a, VkImageView *out) {

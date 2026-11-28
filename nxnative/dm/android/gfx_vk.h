@@ -164,6 +164,8 @@ struct vkimg {
     vkimg_t *as3d;                    // a 2D image a shader declares a 3D image over: its copy as a 3D image of depth 1 (gfx_vk_tex.c "3D reads of 2D textures"), freed with it
     uint64_t as3d_cgen, as3d_frame;   // such a copy: its image's cgen + 1 and the present + 1 at its last copy into it (0: never copied)
     int as3d_no;                      // why the image has no such copy (gfx_vk_tex.c as3d_why), 0 none refused
+    struct vk_tb2d *tb2d;             // a 1D or 2D image a shader reads as a texel buffer: its row 0 of level 0 copied into a buffer (gfx_vk_tex.c "texel buffer reads of 1D and 2D textures"), freed with it
+    int tb2d_no;                      // why the image has no such copy (gfx_vk_tex.c tb2d_why), 0 none refused
 };
 vkimg_t *vk_tex(const tex_t *t);                                 // the image of a texture object (created, uploaded or refreshed as needed)
 // Memory (gfx_vk_core.c, "memory: what the backend holds"): vk_mem_low asks the replay for a trim at its next submission (Android's onLowMemory, front_android.c);
@@ -182,6 +184,11 @@ VkImageView vk_tex_view(const tex_t *t, const view_t *v, int dim, int arrayed, i
 VkImageView vk_tex_view_as(const tex_t *t, const view_t *v, int dim, int arrayed, int as_attachment, vkimg_t **img_out, VkFormat want);   // the same, in the format want (a storage view of the shader's integer class; 0: the texture's own)
 VkImageView vk_tex_view_3d(const tex_t *t, const view_t *v, vkimg_t **img_out);   // a sampled binding that declares a 3D image: vk_tex_view's, a 2D texture's through its 3D copy of depth 1 (*img_out the copy)
 extern uint64_t g_as3d_made, g_as3d_copies, g_as3d_binds;   // such copies made, copies into them recorded, and views of them handed out (gfx_vk_exec.c tex_desc_for's lines)
+// a sampled texel buffer binding over a 1D or 2D texture: a view of its row 0 of level 0 through a copy in a buffer (gfx_vk_tex.c "texel buffer reads of 1D and 2D textures"); as_float:
+// the binding declares no integer format (DM_VK_TBUF_FLOAT may view 32-bit integer texels as floats); *cls the view's class for the shader variants (0 float, 1 uint, 2 sint).
+// VK_NULL_HANDLE where there is none, and *why says why
+VkBufferView vk_tbuf_view_2d(const tex_t *t, const view_t *v, int as_float, int *cls, const char **why);
+extern uint64_t g_tb2d_made, g_tb2d_copies, g_tb2d_binds;   // such copies made, copies into them recorded, and views of them handed out (gfx_vk_exec.c tbuf_desc_for's lines)
 VkFormat vk_int_fmt(uint32_t bytes, int sint);   // the uint (or sint) format of a texel size (1, 2, 4, 8, 16 bytes) that can be stored into; VK_FORMAT_UNDEFINED when none (gfx_vk_tex.c)
 void vk_watch(const vkimg_t *im, const char *what);   // DM_VK_WATCH (gfx_vk_exec.c)
 vkimg_t *vk_tex_by_id(int tid, const view_t **view_out, const tex_t **tex_out);   // registered texture ID → image (NULL if none)

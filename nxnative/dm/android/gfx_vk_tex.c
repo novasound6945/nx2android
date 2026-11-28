@@ -504,7 +504,13 @@ enum { EVICT_KEEP = 60 };
 static uint64_t g_img_n, g_img_bytes, g_img_evicted;   // live images and their bytes, images evicted so far (vk_tex_sweep's line)
 // an image an image keeps of its own (its block-compressed stand-in bc_draw, its 3D copy as3d): its views, then the image once the GPU is past this submission
 static void img_drop_own(vkimg_t *d) { vk_lrz_forget(d); vk_tex_view_drop_all(d); if (d->sub) vk_defer_free_image_sub(d->img, d->sub); else vk_defer_free_image(d->img, d->mem); free(d); }
-static void img_drop(vkimg_t *im) { if (im->bc_draw) img_drop_own(im->bc_draw); if (im->as3d) img_drop_own(im->as3d);
+// a 1D or 2D image a shader reads as a texel buffer: its row 0 of level 0 in a buffer of its own (bytes its memory), and the texel buffer views over it in up to two formats
+// ("texel buffer reads of 1D and 2D textures" below; cgen, frame: its image's cgen + 1 and the present + 1 at the last copy into it, 0 never copied; zeroed: filled with zeros once)
+struct vk_tb2d { VkBuffer buf; VkDeviceMemory mem; uint64_t bytes, cgen, frame; VkBufferView v[2]; VkFormat vf[2]; int zeroed; };
+static uint64_t g_tb2d_live;   // such copies alive (atomic: an image may go on another thread than the replay's, which makes them), at most TB2D_LIVE
+// the views, then the buffer and its memory, once the GPU is past this submission (the views listed first, as vk_tbuf_drop_pool's before their pool's buffer)
+static void tb2d_drop(struct vk_tb2d *c) { for (int k = 0; k < 2; k++) if (c->v[k]) vk_defer_free_bview(c->v[k]); vk_defer_free_buffer(c->buf, c->mem); free(c); __atomic_fetch_sub(&g_tb2d_live, 1, __ATOMIC_RELAXED); }
+static void img_drop(vkimg_t *im) { if (im->bc_draw) img_drop_own(im->bc_draw); if (im->as3d) img_drop_own(im->as3d); if (im->tb2d) tb2d_drop(im->tb2d);
     vk_lrz_forget(im); if (im->lin_mem) nvn_dirty_release(im->lin_mem, im->lin_len); if (im->packaged && !im->pkg_released && im->pkg_mem) nvn_dirty_release(im->pkg_mem, im->pkg_len); g_img_n--; g_img_bytes -= im->size > 0 ? (uint64_t)im->size : 0; alias_unlink(im); vk_tex_view_drop_all(im); if (im->full) vk_defer_free_view(im->full); if (im->sub) vk_defer_free_image_sub(im->img, im->sub); else vk_defer_free_image(im->img, im->mem); free(im); }
 static void img_evict(vkimg_t *o) {   // o is out of g_by_key already
     vk_ev(VKEV_EVICT, o->pool, (uint64_t)o->off, (uint64_t)o->w | (uint64_t)o->h << 16 | (uint64_t)(o->nvn_format & 0xffff) << 32 | (uint64_t)(o->samples & 0xff) << 48);   // (vk_device_lost)
@@ -688,26 +694,26 @@ uint64_t vk_tex_drop_idle(uint64_t idle, uint64_t *n_out) {
     for (int k = 64; k == 64;) {
         akey ks[64]; k = 0;
         for (uint32_t i = 0; i < g_by_key.cap && k < 64; i++) { vkimg_t *im = g_by_key.vals[i]; if (im && idle_img(im, idle)) memcpy(&ks[k++], g_by_key.keys + (size_t)i * g_by_key.klen, sizeof ks[0]); }
-        for (int j = 0; j < k; j++) { vkimg_t *im = nvn_hm_get(&g_by_key, &ks[j]); if (!im) continue; nvn_hm_del(&g_by_key, &ks[j]); bytes += im->vk_bytes + (im->as3d ? im->as3d->vk_bytes : 0); n++; img_drop(im); }
+        for (int j = 0; j < k; j++) { vkimg_t *im = nvn_hm_get(&g_by_key, &ks[j]); if (!im) continue; nvn_hm_del(&g_by_key, &ks[j]); bytes += im->vk_bytes + (im->as3d ? im->as3d->vk_bytes : 0) + (im->tb2d ? im->tb2d->bytes : 0); n++; img_drop(im); }
     }
     pthread_mutex_unlock(&g_img_mu);
     *n_out = n; return bytes;
 }
-// The live images and their memory as the driver sized it (block-compressed stand-ins and 3D copies included: summed here, so img_drop, the families and the stand-ins keep no count),
+// The live images and their memory as the driver sized it (block-compressed stand-ins, 3D copies and row copies included: summed here, so img_drop, the families and the stand-ins keep no count),
 // and those vk_tex_drop_idle would take (the [mem] line: gfx_vk_core.c mem_line)
 void vk_tex_mem(uint64_t idle, uint64_t *n, uint64_t *bytes, uint64_t *n_idle, uint64_t *idle_bytes) {
     pthread_mutex_lock(&g_img_mu);
     *n = g_img_n; *bytes = *n_idle = *idle_bytes = 0;
     for (int tb = 0; tb < 2; tb++) { const nvn_hmap *m = tb ? &g_by_serial : &g_by_key;
         for (uint32_t i = 0; i < m->cap; i++) { vkimg_t *im = m->vals[i]; if (!im) continue;
-            *bytes += im->vk_bytes + (im->bc_draw ? im->bc_draw->vk_bytes : 0) + (im->as3d ? im->as3d->vk_bytes : 0);
-            if (!tb && idle_img(im, idle)) { ++*n_idle; *idle_bytes += im->vk_bytes + (im->as3d ? im->as3d->vk_bytes : 0); } } }
+            *bytes += im->vk_bytes + (im->bc_draw ? im->bc_draw->vk_bytes : 0) + (im->as3d ? im->as3d->vk_bytes : 0) + (im->tb2d ? im->tb2d->bytes : 0);
+            if (!tb && idle_img(im, idle)) { ++*n_idle; *idle_bytes += im->vk_bytes + (im->as3d ? im->as3d->vk_bytes : 0) + (im->tb2d ? im->tb2d->bytes : 0); } } }
     pthread_mutex_unlock(&g_img_mu);
 }
 // What the live images are (DM_VK_IMG_HIST, with each [mem] line): Luigi's Mansion 3 on an 8 GB device reached `images 1008 (2673 MB ...)` within 95 s and was killed, and the
 // trim freed 2 MB, as none of its images is packaged (its textures get their content from GPU copies, so idle_img never takes them). By kind (an attachment once, GPU-written,
 // packaged, other) with those not looked up for PKG_IDLE presents counted, and the 12 largest groups of one format and size. The stand-in of a block-compressed image
-// (bc_draw) and a 3D copy (as3d) count in their image's bytes, as in vk_tex_mem. The fields are copied under g_img_mu; sorting and logging are after it
+// (bc_draw), a 3D copy (as3d) and a row copy (tb2d) count in their image's bytes, as in vk_tex_mem. The fields are copied under g_img_mu; sorting and logging are after it
 typedef struct { uint64_t bytes; uint32_t w, h, d, layers, levels, samples; int kind, nvn, vk, idle; } hist_img;
 typedef struct { hist_img k; uint64_t bytes; uint32_t n, idle; } hist_grp;
 static int hist_key_cmp(const void *a, const void *b) {
@@ -728,7 +734,7 @@ void vk_tex_hist_log(void) {
         for (uint32_t i = 0; i < m->cap && n < cap; i++) { const vkimg_t *im = m->vals[i]; if (!im) continue;
             hist_img *e = &v[n++];
             e->kind = im->rt_last ? 0 : im->gpu_w ? 1 : im->packaged ? 2 : 3;
-            e->bytes = im->vk_bytes + (im->bc_draw ? im->bc_draw->vk_bytes : 0) + (im->as3d ? im->as3d->vk_bytes : 0);
+            e->bytes = im->vk_bytes + (im->bc_draw ? im->bc_draw->vk_bytes : 0) + (im->as3d ? im->as3d->vk_bytes : 0) + (im->tb2d ? im->tb2d->bytes : 0);
             e->nvn = im->nvn_format; e->vk = (int)im->fmt; e->w = im->w; e->h = im->h; e->d = im->d; e->layers = im->layers; e->levels = im->levels; e->samples = im->samples;
             e->idle = g_tex_frame - im->used >= PKG_IDLE; } }
     pthread_mutex_unlock(&g_img_mu);
@@ -1369,15 +1375,18 @@ void vk_tbuf_drop_pool(uint64_t serial) {
 // module, no second pipeline part and no compile at the first draw for a shader whose buffers hold integers. FINAL FANTASY RESONANCE's particles (Niagara: R32UI and
 // R32I parameter buffers) made 19 vertex, 27 fragment and 32 compute variants of that kind in five minutes, each a compile at its first draw. A fetch or a store of
 // 32-bit float texels moves the words as they are (no filter, no conversion: texel buffers have neither), so what the shader reads and writes is unchanged
-int vk_tbuf_float(const tex_t *t) {
+static int tbuf_float_on(void) {
     static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_TBUF_FLOAT"); on = e && atoi(e) != 0; if (on) VKLOG("buffer textures of 32-bit integer texels are viewed as floats (DM_VK_TBUF_FLOAT): no integer-texel shader variants for them"); }
-    if (!on || !t) return 0;
-    const vkfmt_t *f = vk_fmt(t->d.format);
-    return f && f->vk >= VK_FORMAT_R32_UINT && f->vk <= VK_FORMAT_R32G32B32A32_SFLOAT && f->is_int;
+    return on;
 }
+static int tbuf_float_fmt(const vkfmt_t *f) { return f && f->vk >= VK_FORMAT_R32_UINT && f->vk <= VK_FORMAT_R32G32B32A32_SFLOAT && f->is_int; }   // 32-bit integer texels
+static VkFormat tbuf_float_twin(VkFormat vk) {   // the float format of such a format's layout
+    return vk <= VK_FORMAT_R32_SINT ? VK_FORMAT_R32_SFLOAT : vk <= VK_FORMAT_R32G32_SINT ? VK_FORMAT_R32G32_SFLOAT : vk <= VK_FORMAT_R32G32B32_SINT ? VK_FORMAT_R32G32B32_SFLOAT : VK_FORMAT_R32G32B32A32_SFLOAT;
+}
+int vk_tbuf_float(const tex_t *t) { return tbuf_float_on() && t && tbuf_float_fmt(vk_fmt(t->d.format)); }
 static VkFormat tbuf_vkfmt(const tex_t *t, const vkfmt_t *f, int as_float) {   // the view's format: the float kind of the same layout where asked and vk_tbuf_float allows
     if (!as_float || !vk_tbuf_float(t)) return f->vk;
-    return f->vk <= VK_FORMAT_R32_SINT ? VK_FORMAT_R32_SFLOAT : f->vk <= VK_FORMAT_R32G32_SINT ? VK_FORMAT_R32G32_SFLOAT : f->vk <= VK_FORMAT_R32G32B32_SINT ? VK_FORMAT_R32G32B32_SFLOAT : VK_FORMAT_R32G32B32A32_SFLOAT;
+    return tbuf_float_twin(f->vk);
 }
 VkBufferView vk_tbuf_view_f(const tex_t *t, int storage, int as_float);
 unsigned g_tbuf_copies;   // views over a per-bind copy in scratch memory (gfx_vk_exec.c stage_set: such a stage is not kept for later draws, rmemo)
@@ -1456,6 +1465,94 @@ VkBufferView vk_tbuf_view_f(const tex_t *t, int storage, int as_float) {
     }
     pthread_mutex_unlock(&g_tbuf_mu);
     return v;
+}
+// ---- texel buffer reads of 1D and 2D textures ----
+// A shader that declares a texel buffer over a 1D or 2D texture. Romance of the Three Kingdoms XIV's vertex shaders ae839f0c53f1f54c and 737a550eaf55c74e read slot 3 as a
+// texel buffer in the game's own reflection (samplerBuffer / isamplerBuffer: the facts' "buffer", shader_glslc_reflection), and in some draws the game binds a 2D texture
+// there (nvn target 1; most likely its small neutral one, as for the wind volumes above). Vulkan has no texel buffer view of an image, so the binding took the dummy of
+// zeros ([RED] "reads texture slot 3 as a texel buffer ... a texture of target 1 is bound there: it reads zeros", 8 lines in a 16-minute session). On the Switch the
+// texture's header decides how a fetch addresses the texels: an integer 1D fetch (TLDS 1D, how a buffer is read) through a 2D header most likely reads texel (x, 0), row
+// 0 of level 0, and one past the row's end zeros, as any fetch outside a texture (an assumption from how the texture unit takes the header: not measured on the hardware).
+// So such a binding now reads a buffer of TB2D_BYTES that holds a copy of that row (vkCmdCopyImageToBuffer of a width x 1 region) followed by zeros, through a texel
+// buffer view in the format a buffer texture of the texture's format is viewed in (tbuf_vkfmt: its own, or with DM_VK_TBUF_FLOAT the float one of 32-bit integer
+// texels where the binding declares no integer format), so the shader variant follows the view's class as for a buffer texture (gfx_vk_exec.c tbuf_desc_for). The row
+// is copied in the image's format, so the view's format must have its texel size (a view of the texture in another format of the same size reads the same bytes, as on
+// the Switch). The copy is made at the binding's first read and freed with the texture's image (img_drop: an eviction, its pool's end, the idle trim); it is recorded in
+// the upload command buffer behind a full barrier, and copied again when the texture's content can have changed, as the 3D copies above (after a fill on the CPU's side,
+// cgen, at the next read; for a texture the GPU writes once a present while it is read so). Only single-layer, single-sample colour 1D / 2D textures of an uncompressed
+// format whose channels need no swizzle (a texel buffer view has no component mapping), with a row of up to TB2D_BYTES, TB2D_LIVE copies at most, and only for sampled
+// bindings (a storage one's writes would go to the copy): otherwise, or where the device has no texel buffer of the format, the dummy and the [RED] line as before,
+// which names the reason. DM_VK_TBUF_2D_COPY=0 (live, gfx_vk_exec.c tbuf_desc_for): the dummy for all of them, as before
+enum { TB2D_BYTES = 64 << 10, TB2D_LIVE = 64 };   // a copy: its row, then zeros up to 64 KB (16384 RGBA8 texels, the dummy texel buffer's reach); 64 copies alive at most (4 MB)
+uint64_t g_tb2d_made, g_tb2d_copies, g_tb2d_binds;   // (gfx_vk.h)
+static const char *const tb2d_why[] = {NULL, "its row is over 64 KB", "its buffer could not be made"};   // (im->tb2d_no: refused once, not tried at every read)
+static int swz_plain(VkComponentMapping s) {   // a mapping that moves no channel (a texel buffer view has none)
+    return (!s.r || s.r == VK_COMPONENT_SWIZZLE_R) && (!s.g || s.g == VK_COMPONENT_SWIZZLE_G) && (!s.b || s.b == VK_COMPONENT_SWIZZLE_B) && (!s.a || s.a == VK_COMPONENT_SWIZZLE_A);
+}
+// A copy's buffer, device-local, its views made apart (vk_tbuf_view_2d); NULL where it cannot be made
+static struct vk_tb2d *tb2d_new(void) {
+    struct vk_tb2d *c = calloc(1, sizeof *c); if (!c) return NULL;
+    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, TB2D_BYTES, VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE};
+    if (vkCreateBuffer(V.dev, &bi, NULL, &c->buf)) { free(c); return NULL; }
+    VkMemoryRequirements req; vkGetBufferMemoryRequirements(V.dev, c->buf, &req);
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, req.size, vk_mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)};
+    if (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(V.dev, &ai, NULL, &c->mem)) { vkDestroyBuffer(V.dev, c->buf, NULL); free(c); return NULL; }
+    if (vkBindBufferMemory(V.dev, c->buf, c->mem, 0)) { vkDestroyBuffer(V.dev, c->buf, NULL); vkFreeMemory(V.dev, c->mem, NULL); free(c); return NULL; }
+    c->bytes = req.size; __atomic_fetch_add(&g_tb2d_live, 1, __ATOMIC_RELAXED);
+    return c;
+}
+// im's row 0 of level 0 into c's buffer, in the upload command buffer (as3d_copy above): zeros over the whole buffer the first time, then the row over its start. While im
+// has no content yet (never prepared) the buffer keeps its zeros, and is copied at the next read
+static void tb2d_copy(struct vk_tb2d *c, const vkimg_t *im) {
+    VkCommandBuffer cb = vk_upload_cmd();
+    vk_img_barrier_all(cb);   // after im's upload or clear in this buffer, and after the earlier submissions' reads of the buffer
+    if (!c->zeroed) { vkCmdFillBuffer(cb, c->buf, 0, VK_WHOLE_SIZE, 0); c->zeroed = 1; if (im->layout == VK_IMAGE_LAYOUT_GENERAL) vk_img_barrier_all(cb); }   // (the row's copy writes over the fill)
+    if (im->layout != VK_IMAGE_LAYOUT_GENERAL) return;
+    VkBufferImageCopy r = {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {im->w, 1, 1}};   // (tightly packed: the row's texels from the buffer's start)
+    vkCmdCopyImageToBuffer(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, c->buf, 1, &r);
+    c->cgen = im->cgen + 1; c->frame = g_tex_frame + 1; g_tb2d_copies++;
+}
+VkBufferView vk_tbuf_view_2d(const tex_t *t, const view_t *vw, int as_float, int *cls, const char **why) {   // (gfx_vk.h)
+    *cls = 0; *why = NULL;
+    static const char *const kind = "not a colour 1D or 2D texture of one layer and one sample", *form = "its format is not an uncompressed colour format of its image's texel size";
+    if (!vk_sub_open()) { *why = "outside a submission"; return VK_NULL_HANDLE; }
+    // what the registration says first: a texture the copy cannot take gets no image made or uploaded for this binding (vk_tex)
+    int tg = t->d.target;
+    if ((tg != NVN_TEXTURE_TARGET_1D && tg != NVN_TEXTURE_TARGET_1D_ARRAY && tg != NVN_TEXTURE_TARGET_2D && tg != NVN_TEXTURE_TARGET_2D_ARRAY && tg != NVN_TEXTURE_TARGET_RECTANGLE) ||
+        layers_of(&t->d) != 1 || t->d.samples > 1) { *why = kind; return VK_NULL_HANDLE; }
+    const vkfmt_t *f = vk_fmt(vw && vw->set_format ? vw->format : t->d.format), *tf = vk_fmt(t->d.format);
+    if (!f || !tf || f->compressed || f->dec || f->depth || f->stencil || tf->compressed || tf->dec || f->bpb != tf->bpb || !f->bpb) { *why = form; return VK_NULL_HANDLE; }
+    if (!swz_plain(sample_swizzle(&f->swz, t, vw, 0))) { *why = "its channels are swizzled (a texel buffer view has no channel mapping)"; return VK_NULL_HANDLE; }
+    vkimg_t *im = vk_tex(t);
+    if (!im) { *why = "the texture has no image"; return VK_NULL_HANDLE; }
+    if (im->novl) alias_check(im);
+    if ((im->vtype != VK_IMAGE_VIEW_TYPE_1D && im->vtype != VK_IMAGE_VIEW_TYPE_1D_ARRAY && im->vtype != VK_IMAGE_VIEW_TYPE_2D && im->vtype != VK_IMAGE_VIEW_TYPE_2D_ARRAY) || im->layers != 1 ||
+        im->d != 1 || im->samples > 1 || im->aspect != VK_IMAGE_ASPECT_COLOR_BIT || !(im->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) { *why = kind; return VK_NULL_HANDLE; }
+    const vkfmt_t *imf = vk_fmt(im->nvn_format);   // (the image's own: the row is copied in its texel layout)
+    if (!imf || imf->compressed || imf->dec || imf->bpb != f->bpb) { *why = form; return VK_NULL_HANDLE; }
+    if (!im->tb2d && !im->tb2d_no && (uint64_t)im->w * f->bpb > TB2D_BYTES) im->tb2d_no = 1;
+    if (im->tb2d_no) { *why = tb2d_why[im->tb2d_no]; return VK_NULL_HANDLE; }
+    int fl = as_float && tbuf_float_on() && tbuf_float_fmt(f);   // (tbuf_vkfmt's rule, for the view's format)
+    VkFormat vf = fl ? tbuf_float_twin(f->vk) : f->vk;
+    struct vk_tb2d *c = im->tb2d; int k = 0;
+    if (c) while (k < 2 && c->v[k] && c->vf[k] != vf) k++;
+    if (!c || k == 2 || !c->v[k]) {   // a view in a format it has none in yet (and the copy itself, the first time)
+        if (k == 2) { *why = "its copy has views in two other formats already"; return VK_NULL_HANDLE; }
+        VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(V.pd, vf, &fp);
+        if (!(fp.bufferFeatures & VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT)) { *why = "the device has no texel buffer of its format"; return VK_NULL_HANDLE; }
+        if (!c) {
+            if (__atomic_load_n(&g_tb2d_live, __ATOMIC_RELAXED) >= TB2D_LIVE) { *why = "64 copies are alive already"; return VK_NULL_HANDLE; }   // (not kept: one may go)
+            if (!(c = tb2d_new())) { im->tb2d_no = 2; *why = tb2d_why[2]; return VK_NULL_HANDLE; }
+            im->tb2d = c; g_tb2d_made++;
+        }
+        uint64_t n = TB2D_BYTES / f->bpb; if (n > V.props.limits.maxTexelBufferElements) n = V.props.limits.maxTexelBufferElements;   // (65536 at least: never here)
+        VkBufferViewCreateInfo ci = {VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO, NULL, 0, c->buf, vf, 0, n * f->bpb};
+        if (vkCreateBufferView(V.dev, &ci, NULL, &c->v[k])) { c->v[k] = VK_NULL_HANDLE; *why = "its texel buffer view could not be made"; return VK_NULL_HANDLE; }
+        c->vf[k] = vf;
+    }
+    if (c->cgen != im->cgen + 1 || (im->gpu_w && c->frame != g_tex_frame + 1)) tb2d_copy(c, im);
+    g_tb2d_binds++; *cls = fl || !f->is_int ? 0 : f->is_sint ? 2 : 1;
+    return c->v[k];
 }
 // A depth / stencil image read back by the CPU (mtl_read_texels) is copied aspect by aspect: a buffer copy of the depth aspect holds 2 bytes a texel (D16) or 4 (D32F; D24
 // in the low 24 bits of 4) and one of the stencil aspect 1, tightly packed, whatever the combined texel's size. The guest's texels (bpb bytes each) are rebuilt from them:
