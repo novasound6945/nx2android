@@ -12,7 +12,7 @@
 # Two things this game needed beyond the SDK's defaults, both described in this folder's README.md: the audio renderer's work buffer is sized by the
 # renderer service's budget rather than by the local SDK's CPU/manual size (KTGL's internal pools have only a few hundred bytes to spare, and the extra
 # 1.37 MB pushed one of them over — the subsystem's process step returned -51 and the game tore audio down and exited), and nn::fs's option-word
-# QueryMountRomCacheSize / MountRom overloads. No env switches and no code cuts.
+# QueryMountRomCacheSize / MountRom overloads. (This fork: env switches below for the Retroid Pocket 6, and one code cut for 1.0.10's main, the resource pump, in patches.py.)
 readme_name	ROMANCE OF THE THREE KINGDOMS XIV
 readme_image	docs/images/romance-of-the-three-kingdoms-xiv.jpg
 readme_tag	v0.4.0

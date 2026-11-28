@@ -57,8 +57,13 @@ Update v786432 (1.1.1) over the base game, with add-on content 49 (the expansion
 |---|---|---|
 | the DSP service's work-buffer budget, with the local CPU/manual buffer supplied by the host | `dm/host/hle_audren.c` (`ar_service_work_size`, `ar_open`) | KTGL's internal pools have a few hundred bytes to spare; the CPU-sized allocation (1.37 MB more) pushed one over and the subsystem's process step returned -51; see [Audio](#audio) |
 | `nn::fs::QueryMountRomCacheSize(size_t*, int)` and `nn::fs::MountRom(const char*, int, void*, size_t)` | `dm/host/hle_fs.c` | the game calls the option-word forms at `main+0x5a20` / `main+0x5a80`; without them it aborts at `[RED] sf: the game connects to service fsp-srv itself` |
+| the resource pump sleeps 262 µs between passes instead of yielding (1.0.10 main) | `patches.py` | see [Resource pump](#resource-pump) |
 
-No game-specific code cuts. The frame rate needs none: the game is 30 fps on the Switch too.
+One code cut, for 1.0.10's main (below). The frame rate needs none: the game is 30 fps on the Switch too.
+
+### Resource pump
+
+KTGL's resource scheduler thread (`KIDSResourceScheduler`, priority 44, core 0) wakes on a light event and then runs a pump (`main+0x3387f0`) that loops while its flag word says a resource was requested or released (bits 27 / 28 of `S+0x1c8`, set from about 330 places on a refcount's 0↔1 step, with no signal). Each pass yields and walks the whole resource table for loads and frees to hand out. While the game keeps taking and dropping resources (title → campaign map) the pump never leaves its loop. On the Switch the yield hands core 0 to the main thread (also priority 44 on core 0), so the pump runs only in that core's idle time. On Android it took a core of its own: `[RED] yield watchdog: thread 0x1005 'KIDSResourceScheduler' ... yielded 36713 times a second for 30 s` (Retroid Pocket 6, 1.0.10), and the host's yield back-off did not catch it, because each pass that hands something out moves the registers it watches. The cut in `patches.py` keeps the first pass after a wake-up as it was and makes the later passes of the same run sleep 262 µs (`nn::os::SleepThread`) instead of yielding. Every pass still handles everything pending, so a request waits at most one such sleep. 1.1.1's main (`33e595cf…`) is a different build and has no cut: its bytes were not checked.
 
 ### Audio
 
