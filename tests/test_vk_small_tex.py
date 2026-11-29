@@ -335,8 +335,28 @@ class SmallTextures(unittest.TestCase):
         self.assertEqual(got[1], 10)
         self.assertEqual(got[0], self.full_decode(N_BC1_RGBA, 16, 8, blocks, pitch, by, 4)[:40])
 
+    def test_large_bc_row0_reads_only_its_first_block_row(self):
+        # textures whose level 0 is over 4 MB (RotK8 Remake's 4096x2048 BC3 one: 8 MB), from random block-linear storage: the row read straight from storage, block by block, equals
+        # the first texel row of a decode of the first block row of a whole deswizzle; an sRGB one's bytes are the same (its texels RGBA8 sRGB); a row wider than the buffer is capped
+        for nvn, blk, w, h, vk in ((N_BC1_RGBA, 8, 4096, 4096, RGBA8), (0x44, 16, 4096, 2048, RGBA8), (0x48, 16, 4096, 2048, RGBA8_SRGB), (N_BC7, 16, 8192, 1024, RGBA8),
+                                   (N_BC4, 8, 2048, 8192, R8)):
+            with self.subTest(nvn=hex(nvn), w=w, h=h):
+                d = self.desc(T_2D, nvn, w, h); lay = Layout(); self.L.nvn_tex_layout(C.byref(d), C.byref(lay))
+                self.assertGreater(lay.size, 4 << 20)
+                mem = (C.c_uint8 * lay.size).from_buffer_copy(random.Random(nvn + w).randbytes(lay.size))
+                pitch = (w // 4) * blk; full = (C.c_uint8 * (pitch * (h // 4)))()
+                self.assertEqual(self.L.nvn_deswizzle(C.byref(d), 0, 0, mem, full, pitch), 0)
+                bpt = 1 if vk == R8 else 4
+                want = self.full_decode(nvn, w, 4, bytes(full[:pitch]), pitch, 1, bpt)[:w * bpt]
+                got, why = self.row0(d, mem, lay.size)
+                self.assertIsNone(why)
+                self.assertEqual(got[1:], (w, vk, bpt)); self.assertEqual(got[0], want); self.assertTrue(any(want))
+                if nvn == 0x44:   # (capped: 1000 texels of the 4096, from the first 250 blocks)
+                    got, why = self.row0(d, mem, lay.size, cap=4000); self.assertEqual((got[0], got[1]), (want[:4000], 1000))
+                    got, why = self.row0(d, mem, lay.size - 1); self.assertIsNone(got); self.assertIn('smaller', why.decode())
+
     def test_bc_refusals(self):
-        for nvn, text in ((N_BC1_SRGB, 'sRGB'), (N_BC7_SRGB, 'sRGB'), (0x79, 'not a BC one'), (N_RGBA8, 'not a BC one')):
+        for nvn, text in ((0x79, 'not a BC one'), (N_RGBA8, 'not a BC one')):
             d = self.desc(T_2D, nvn, 8, 8)
             mem = (C.c_uint8 * 4096)(); got, why = self.row0(d, mem, 4096)
             self.assertIsNone(got); self.assertIn(text, why.decode())
@@ -349,11 +369,11 @@ class SmallTextures(unittest.TestCase):
             self.assertIsNone(got, name)
         got, why = self.row0(d, mem, lay.size - 1)   # storage smaller than its layout
         self.assertIsNone(got); self.assertIn('smaller', why.decode())
-        got, why = self.row0(self.desc(T_2D, N_BC1_RGBA, 4096, 4096), mem, 1 << 30)   # level 0 over 4 MB (8 MB of BC1)
-        self.assertIsNone(got); self.assertIn('4 MB', why.decode())
+        # (a level 0 over 4 MB is read now: test_large_bc_row0_reads_only_its_first_block_row)
 
     def test_row_check_formats(self):
-        for nvn, vk, bpt in ((0x41, RGBA8, 4), (0x42, RGBA8, 4), (0x43, RGBA8, 4), (0x44, RGBA8, 4), (0x49, R8, 1), (0x4b, RG8, 2), (0x4d, RGBA8, 4), (0x4f, RGBA16F, 8), (0x50, RGBA16F, 8)):
+        for nvn, vk, bpt in ((0x41, RGBA8, 4), (0x42, RGBA8, 4), (0x43, RGBA8, 4), (0x44, RGBA8, 4), (0x49, R8, 1), (0x4b, RG8, 2), (0x4d, RGBA8, 4), (0x4f, RGBA16F, 8), (0x50, RGBA16F, 8),
+                             (0x45, RGBA8_SRGB, 4), (0x46, RGBA8_SRGB, 4), (0x47, RGBA8_SRGB, 4), (0x48, RGBA8_SRGB, 4), (0x4e, RGBA8_SRGB, 4)):   # (sRGB: its bytes, which the caller decodes)
             vkf = C.c_int(); b = C.c_uint(); why = C.c_char_p()
             self.assertEqual(self.L.vk_tex_bc_row_check(C.byref(self.desc(T_2D, nvn, 8, 8)), C.byref(vkf), C.byref(b), C.byref(why)), 1, nvn)
             self.assertEqual((vkf.value, b.value), (vk, bpt), nvn)

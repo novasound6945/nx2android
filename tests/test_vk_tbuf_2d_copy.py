@@ -58,6 +58,8 @@ static void fmts(void) {
     fmt(0x33, VK_FORMAT_X8_D24_UNORM_PACK32, 4, 0, 0); FMTS[0x33].depth = 1; fmt(0x35, VK_FORMAT_D24_UNORM_S8_UINT, 4, 0, 0); FMTS[0x35].depth = FMTS[0x35].stencil = 1;
     fmt(0x9A, VK_FORMAT_B8G8R8A8_UNORM, 4, 0, 0); fmt(0x9C, VK_FORMAT_B8G8R8A8_SRGB, 4, 0, 0); fmt(0x3D, VK_FORMAT_A2B10G10R10_UNORM_PACK32, 4, 0, 0);
     fmt(0x41, VK_FORMAT_BC1_RGB_UNORM_BLOCK, 8, 0, 0); FMTS[0x41].bw = FMTS[0x41].bh = 4; FMTS[0x41].compressed = 1;
+    fmt(0x44, VK_FORMAT_BC3_UNORM_BLOCK, 16, 0, 0); FMTS[0x44].bw = FMTS[0x44].bh = 4; FMTS[0x44].compressed = 1;
+    fmt(0x48, VK_FORMAT_BC3_SRGB_BLOCK, 16, 0, 0); FMTS[0x48].bw = FMTS[0x48].bh = 4; FMTS[0x48].compressed = 1;
 }
 static const vkfmt_t *vk_fmt(int f) { return f > 0 && f < 0x9D && FMTS[f].kind ? &FMTS[f] : NULL; }
 // the texture being bound: its registration, its view and the image vk_tex finds for it
@@ -82,9 +84,14 @@ static VkCommandBuffer vk_upload_cmd(void) { assert(sub_open); return UPLOAD_CB;
 static void vk_img_barrier_all(VkCommandBuffer cb) { note('B', cb, 0); }
 static VkDeviceSize fill_off, fill_size; static uint32_t fill_data;
 static void vkCmdFillBuffer(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, VkDeviceSize n, uint32_t d) { note('F', cb, (uint64_t)(uintptr_t)b); fill_off = o; fill_size = n; fill_data = d; }
-// block-compressed rows decoded on the CPU (vk_tbuf_view_2d's bc branch): not this harness's subject (tests/test_vk_small_tex.py), a block-compressed texture is refused as it was before
-static int vk_tex_bc_row_check(const nvn_texdesc *d, VkFormat *vkf, unsigned *bpt, const char **why) { (void)d; (void)vkf; (void)bpt; (void)why; return 0; }   // (refuses with no reason of its own: the "not an uncompressed colour or depth format" line)
-static int vk_tex_bc_row0(const nvn_texdesc *d, const void *mem, uint64_t size, uint8_t *row, size_t cap, uint32_t *texels, VkFormat *vkf, unsigned *bpt, const char **why) { (void)d; (void)mem; (void)size; (void)row; (void)cap; (void)texels; (void)vkf; (void)bpt; (void)why; assert(!"no BC texture in this harness"); return 0; }
+// block-compressed rows decoded on the CPU (vk_tbuf_view_2d's bc branch; the decode itself: tests/test_vk_small_tex.py): refused with no reason of its own (the "not an uncompressed
+// colour or depth format" line) unless bc_on, then a decoded row of bc_vk texels of bc_bpt bytes, byte i (i * 7 + 3) & 255, as wide as the texture and the cap allow; what it was asked
+static int bc_on, nbc_rows; static VkFormat bc_vk = VK_FORMAT_R8G8B8A8_UNORM; static unsigned bc_bpt = 4; static size_t bc_cap;
+static int vk_tex_bc_row_check(const nvn_texdesc *d, VkFormat *vkf, unsigned *bpt, const char **why) { (void)d; (void)why; if (!bc_on) return 0; *vkf = bc_vk; *bpt = bc_bpt; return 1; }
+static int vk_tex_bc_row0(const nvn_texdesc *d, const void *mem, uint64_t size, uint8_t *row, size_t cap, uint32_t *texels, VkFormat *vkf, unsigned *bpt, const char **why) {
+    (void)size; (void)why; assert(bc_on && mem); nbc_rows++; bc_cap = cap;
+    uint32_t n = d->width < cap / bc_bpt ? d->width : (uint32_t)(cap / bc_bpt); for (size_t i = 0; i < (size_t)n * bc_bpt; i++) row[i] = (uint8_t)((i * 7 + 3) & 255);
+    *texels = n; *vkf = bc_vk; *bpt = bc_bpt; return 1; }
 // a texture of a sparse virtual pool (gfx_vk_tex.c sparse_tex): its storage is not at t->mem
 static int sparse_flag;
 static int sparse_tex(const tex_t *t) { (void)t; return sparse_flag; }
@@ -495,6 +502,31 @@ int main(void) {
     vkimg_t *gc = image(0x25, 8, 8, VK_IMAGE_VIEW_TYPE_2D); gc->gpu_w = 1; gc->usage &= ~VK_IMAGE_USAGE_TRANSFER_SRC_BIT; use(gc, NVN_TEXTURE_TARGET_2D); cur_tex.set_swz = 1; cur_tex.swz = BGR1;
     assert(!bind(RK_TBUF, 42, 0) && nred == 3 && strstr(last_log(), "(no row copy of it: its image cannot be copied from)"));
     vkimg_t *gl[] = {gs, gu, gh, gf, gb, gq, gq2, g3, gz, gr, gp, gc}; drop_all(gl, (int)(sizeof gl / sizeof *gl)); assert(g_tb2d_live == 0 && g_tb2d_mem == 0 && !g_tb2d_head);
+    // 20. a block-compressed texture's decoded row read through an sRGB view (RotK8 Remake, build 1.0.1-22: a 4096x2048 BC3 texture, 0x44, under d07ed992f95ff00f's and 93428b7671daeae3's
+    //     texel buffer slots through BC3 sRGB views, 0x48): its texels' bytes as sRGB, written as linear halves (vk_swz_texels over RGBA8 sRGB: the sRGB table), an RGBA16F view; its row
+    //     of 4096 texels within the buffer (8 bytes each: 8192 at most, the decode asked for that many); no [RED]
+    bc_on = 1; nred = 0; submission(); int nb20 = nbc_rows;
+    vkimg_t *b3 = image(0x44, 4096, 2048, VK_IMAGE_VIEW_TYPE_2D); use(b3, NVN_TEXTURE_TARGET_2D); cur_tex.mem = guest; cur_tex.L.size = sizeof guest;
+    has_view = 1; memset(&cur_view, 0, sizeof cur_view); cur_view.set_format = 1; cur_view.format = 0x48;
+    VkBufferView b3v = bind(RK_TBUF, 3, 0);
+    assert(b3v && b3->tb2d && !nred && nbc_rows == nb20 + 1 && bc_cap == 8192u * 4 && last_bview.format == VK_FORMAT_R16G16B16A16_SFLOAT && g_num == 0);
+    assert(b3->tb2d->size == 36864 && kopy_r.size == 4096u * 8 && kopy_dst == b3->tb2d->buf && kopy_src == SCRATCH_BUF);
+    {   // (the bytes uploaded: the decoded row mapped as RGBA8 sRGB, through the production table)
+        static uint8_t dec[4096 * 4], lin[4096 * 8]; for (size_t i = 0; i < sizeof dec; i++) dec[i] = (uint8_t)((i * 7 + 3) & 255);
+        int id[4] = {0, 0, 0, 0}; assert(vk_swz_texels(VK_FORMAT_R8G8B8A8_SRGB, id, dec, 4096, lin) && !memcmp(scratch_mem, lin, sizeof lin));
+        uint16_t lut[512]; vk_srgb_halves(lut); uint16_t h0; memcpy(&h0, scratch_mem, 2); assert(h0 == lut[3] && h0 != 0);   // (texel 0's R: byte 3 decoded)
+    }
+    assert(logged("reads texture id 10670 (nvn format 0x44 target 1 4096x2048, block-compressed) as a texel buffer: it reads its row 0 of level 0 decoded on the CPU (4096 texels, then zeros; vk format 97)", NULL));
+    //     unchanged: nothing; its storage filled again (cgen): decoded again
+    submission(); assert(bind(RK_TBUF, 3, 0) == b3v && nev == 0 && nbc_rows == nb20 + 1);
+    b3->cgen++; submission(); assert(bind(RK_TBUF, 3, 0) == b3v && nbc_rows == nb20 + 2 && ops_since(0, 'K') == 1);
+    //     through its own UNORM format the same texture's row is the decoded bytes as they are (RGBA8, no mapping): the copy's other view, filled again over zeros
+    submission(); has_view = 0; assert(bind(RK_TBUF, 3, 0) && last_bview.format == VK_FORMAT_R8G8B8A8_UNORM && kopy_r.size == 4096u * 4 && ops_since(0, 'F') == 1);
+    {   static uint8_t dec[4096 * 4]; for (size_t i = 0; i < sizeof dec; i++) dec[i] = (uint8_t)((i * 7 + 3) & 255); assert(!memcmp(scratch_mem, dec, sizeof dec)); }
+    //     a mapping over a decoded row, refused before, now applied on the CPU after the decode (B, G, R, one into RGBA8)
+    vkimg_t *bm20 = image(0x44, 16, 16, VK_IMAGE_VIEW_TYPE_2D); use(bm20, NVN_TEXTURE_TARGET_2D); cur_tex.mem = guest; cur_tex.L.size = sizeof guest; cur_tex.set_swz = 1; cur_tex.swz = BGR1; submission();
+    assert(bind(RK_TBUF, 3, 0) && !nred && last_bview.format == VK_FORMAT_R8G8B8A8_UNORM && kopy_r.size == 64 && scratch_mem[0] == 17 && scratch_mem[1] == 10 && scratch_mem[2] == 3 && scratch_mem[3] == 0xff);
+    bc_on = 0; vkimg_t *bl20[] = {b3, bm20}; drop_all(bl20, 2); assert(g_tb2d_live == 0);
     puts("row copies of textures for texel buffer bindings (1D, 2D, 3D, arrays, cubes; depth as floats; channel-mapped on the CPU or the GPU; in slots of the image blocks): made, copied, bound, copied again, freed, refused with a reason");
     return 0;
 }

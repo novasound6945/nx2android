@@ -615,7 +615,8 @@ int vk_tex_down_level(const nvn_texdesc *d, const void *mem, uint64_t size, unsi
     return 1;
 }
 // What a block-compressed texture's row 0 of level 0 decodes into for a texel buffer (vk_tbuf_view_2d): the decoder's formats (nvn_bc_decode: R8 / RG8 for BC4 / BC5, RGBA8 for the
-// colour ones, RGBA16F for BC6H). The sRGB BC formats have no texel buffer format (the sRGB conversion is the image view's), ASTC is not decoded here. 1: the texture can; else why
+// colour ones, RGBA16F for BC6H). An sRGB BC format's texels are its sRGB bytes (RGBA8 sRGB), which no texel buffer holds: the caller writes them as linear halves (vk_swz_texels).
+// ASTC is not decoded here. 1: the texture can; else why
 int vk_tex_bc_row_check(const nvn_texdesc *d, VkFormat *vkf, unsigned *bpt, const char **why) {
     const char *w = NULL; VkFormat f = VK_FORMAT_UNDEFINED;
     switch (d->format) {
@@ -623,7 +624,7 @@ int vk_tex_bc_row_check(const nvn_texdesc *d, VkFormat *vkf, unsigned *bpt, cons
     case 0x49: f = VK_FORMAT_R8_UNORM; break; case 0x4a: f = VK_FORMAT_R8_SNORM; break;           // BC4 unsigned, signed
     case 0x4b: f = VK_FORMAT_R8G8_UNORM; break; case 0x4c: f = VK_FORMAT_R8G8_SNORM; break;       // BC5
     case 0x4f: case 0x50: f = VK_FORMAT_R16G16B16A16_SFLOAT; break;                                // BC6H
-    case 0x45: case 0x46: case 0x47: case 0x48: case 0x4e: w = "its format is an sRGB block-compressed one (a texel buffer view has no sRGB format)"; break;
+    case 0x45: case 0x46: case 0x47: case 0x48: case 0x4e: f = VK_FORMAT_R8G8B8A8_SRGB; break;                              // BC1, BC2, BC3, BC7 sRGB
     default: w = "its format is not a BC one the CPU decodes"; break;
     }
     if (!w && (d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_SPARSE))) w = "its storage is linear or sparse";
@@ -632,25 +633,31 @@ int vk_tex_bc_row_check(const nvn_texdesc *d, VkFormat *vkf, unsigned *bpt, cons
     *vkf = f; *bpt = nvn_bc_pixel_size(d->format);
     return *bpt != 0;
 }
-// Row 0 of level 0 of a BC texture decoded into row (cap bytes), *texels of it (the width, capped at what cap holds), in *vkf and *bpt bytes a texel. Level 0 of layer 0 is deswizzled
-// whole (every slice of a 3D one, as nvn_deswizzle gives them; at most 4 MB: the block-linear layout has no single row) and only its first block row decoded. Romance of the Three
-// Kingdoms 8 Remake's vertex shader d07ed992f95ff00f fetches two values from a slot that holds a BC7 2D texture
+// Row 0 of level 0 of a BC texture decoded into row (cap bytes), *texels of it (the width, capped at what cap holds), in *vkf and *bpt bytes a texel. Only the blocks of its first
+// block row the texels need are read (layer 0, slice 0), each straight from the block-linear storage where nvn_bl_offset puts it (as vk_tex_row0_raw reads texels: a block of 8 or
+// 16 bytes never straddles a GOB row's 16-byte segment), and decoded one texel high. Romance of the Three Kingdoms 8 Remake's vertex shader d07ed992f95ff00f fetches two values from
+// a slot that holds a BC7 2D texture; there and under 93428b7671daeae3 it leaves a 4096x2048 BC3 one too (its level 0 8 MB, over the 4 MB this deswizzled whole before: [RED]
+// "its level 0 is over 4 MB" after a long session, build 1.0.1-22), so no size of the level limits it now
 int vk_tex_bc_row0(const nvn_texdesc *d, const void *mem, uint64_t size, uint8_t *row, size_t cap, uint32_t *texels, VkFormat *vkf, unsigned *bpt, const char **why) {
     const char *w = NULL; if (!why) why = &w;
     if (!mem || !row || !vk_tex_bc_row_check(d, vkf, bpt, why)) { if (!*why) *why = "no storage"; return 0; }
     unsigned blk = nvn_bc_block_size(d->format);
-    uint64_t width = d->width ? d->width : 1, height = d->target == 0 || d->target == 3 ? 1 : (d->height ? d->height : 1);   // (a 1D array's height is its layer count)
-    uint64_t slices = d->target == 2 ? (d->depth ? d->depth : 1) : 1;
-    uint64_t bx = (width + 3) / 4, by = (height + 3) / 4, pitch = bx * blk, bytes = pitch * by * slices;
+    uint32_t row_bytes, rows, slices, bpb; uint64_t base; unsigned th, td;
+    if (!blk || nvn_deswizzle_geom(d, 0, 0, &row_bytes, &rows, &slices, &base, &th, &td, &bpb) || bpb != blk) { *why = "its storage was refused by the deswizzle"; return 0; }
     nvn_texlayout L; nvn_tex_layout(d, &L);
-    if (!blk || bytes > (4u << 20)) { *why = "its level 0 is over 4 MB"; return 0; }
     if (L.size > size) { *why = "its storage is smaller than its layout"; return 0; }
-    uint64_t n = width < cap / *bpt ? width : cap / *bpt;
+    uint64_t width = d->width ? d->width : 1, n = width < cap / *bpt ? width : cap / *bpt;
     if (!n) { *why = "its row does not fit"; return 0; }
-    uint8_t *blocks = malloc((size_t)bytes); if (!blocks) { *why = "out of memory"; return 0; }
-    int ok = !nvn_deswizzle(d, 0, 0, mem, blocks, (size_t)pitch);
-    if (!ok) *why = "its storage was refused by the deswizzle";
-    else if (nvn_bc_decode(d->format, (unsigned)n, 1, 1, blocks, (size_t)bytes, (size_t)pitch, (size_t)bytes, row, (size_t)(n * *bpt), (size_t)(n * *bpt), (size_t)(n * *bpt))) { ok = 0; *why = "the decoder refused its blocks"; }
+    uint32_t nb = (uint32_t)((n + 3) / 4);   // (the blocks the texels lie in)
+    uint8_t *blocks = malloc((size_t)nb * blk); if (!blocks) { *why = "out of memory"; return 0; }
+    int ok = 1;
+    for (uint32_t i = 0; i < nb && ok; i++) {
+        uint64_t o = base + nvn_bl_offset(i * blk, 0, 0, row_bytes, rows, th, td);
+        if (o + blk > size) { ok = 0; *why = "its storage is smaller than its layout"; break; }
+        memcpy(blocks + (size_t)i * blk, (const uint8_t *)mem + o, blk);
+    }
+    size_t nbytes = (size_t)nb * blk;
+    if (ok && nvn_bc_decode(d->format, (unsigned)n, 1, 1, blocks, nbytes, nbytes, nbytes, row, (size_t)(n * *bpt), (size_t)(n * *bpt), (size_t)(n * *bpt))) { ok = 0; *why = "the decoder refused its blocks"; }
     free(blocks);
     if (ok) *texels = (uint32_t)n;
     return ok;
@@ -2359,7 +2366,7 @@ uint64_t g_tb2d_made, g_tb2d_copies, g_tb2d_binds, g_tb2d_evicted;   // (gfx_vk.
 static uint64_t g_tb2d_tick;   // reads of copies so far (a copy's used: the replay thread's)
 uint64_t g_tb2d_bc_rows, g_tb2d_swz_rows, g_tb2d_depth_rows, g_tb2d_swz_gpu_rows;   // of the copies: rows of a block-compressed texture decoded on the CPU, rows mapped on the CPU, rows of a depth texture's depth, rows mapped on the GPU
 __thread uint32_t vk_tb2d_texels; __thread int vk_tb2d_vkfmt, vk_tb2d_how, vk_tb2d_sw[4];   // the last vk_tbuf_view_2d's row: its texels, the view's VkFormat, how it is filled (TB2D_GPU ..., gfx_vk.h), and its mapping
-static const char *const tb2d_why[] = {NULL, "its row is over 64 KB", "its buffer could not be made", "its block-compressed level 0 cannot be decoded for the row (over 4 MB, or refused)",
+static const char *const tb2d_why[] = {NULL, "its row is over 64 KB", "its buffer could not be made", "its block-compressed row cannot be decoded (its storage or blocks refused)",
                                        "its channels are swizzled and its row cannot be read from its guest storage (refused)",
                                        "its channels are swizzled and the channel-mapping compute pipeline could not be made (shaders/swzrow.comp)"};   // (im->tb2d_no: refused once, not tried at every read)
 static int swz_plain_in(VkComponentMapping s, VkFormat vk) { int sw[4] = {(int)s.r, (int)s.g, (int)s.b, (int)s.a}; return vk_swz_plain(sw, vk_swz_comps(vk)); }   // (a texel buffer view has no mapping)
@@ -2436,13 +2443,20 @@ static void tb2d_put(struct vk_tb2d *c, const vkimg_t *im, const uint8_t *row, u
     VkBufferCopy r = {so, 0, (VkDeviceSize)n * bpt}; vkCmdCopyBuffer(cb, sb, c->buf, 1, &r);
     c->cgen = im->cgen + 1; c->frame = g_tex_frame + 1; c->up = g_up_gen; c->key = key; g_tb2d_copies++;
 }
-// A block-compressed texture's row 0 of level 0, decoded on the CPU (vk_tex_bc_row0) and uploaded (tb2d_put): Romance of the Three Kingdoms 8 Remake's vertex shader d07ed992f95ff00f
-// fetches two values from slot 3, where the game binds BC7 2D textures (nvn format 0x4d), and a GPU image to buffer copy cannot read blocks as texels
-static int tb2d_bc_fill(struct vk_tb2d *c, const tex_t *t, const vkimg_t *im, uint32_t *ntex, const char **why) {
+// A block-compressed texture's row 0 of level 0, decoded on the CPU (vk_tex_bc_row0: at most cap bytes of texels) and uploaded (tb2d_put): Romance of the Three Kingdoms 8 Remake's
+// vertex shader d07ed992f95ff00f fetches two values from slot 3, where the game binds BC7 2D textures (nvn format 0x4d), and a GPU image to buffer copy cannot read blocks as texels.
+// sw: where not NULL, the decoded texels (of format in: the decoder's, RGBA8 sRGB for an sRGB view's bytes) mapped by it into their four-component format (vk_swz_texels: an sRGB
+// view's as linear halves), the content of key. The same game reads a 4096x2048 BC3 texture through a BC3 sRGB view (0x48 over 0x44) there: the sampler would return linear values
+static int tb2d_bc_fill(struct vk_tb2d *c, const tex_t *t, const vkimg_t *im, VkFormat in, const int *sw, uint64_t key, size_t cap, uint32_t *ntex, const char **why) {
     uint8_t *row = malloc(TB2D_BYTES); VkFormat vkf; unsigned bpt; uint32_t n = 0;
     if (!row) { *why = "out of memory"; return 0; }
-    if (!vk_tex_bc_row0(&t->d, t->mem, t->L.size, row, TB2D_BYTES, &n, &vkf, &bpt, why)) { free(row); return 0; }
-    tb2d_put(c, im, row, n, bpt, 0); free(row);
+    if (!vk_tex_bc_row0(&t->d, t->mem, t->L.size, row, cap < TB2D_BYTES ? cap : TB2D_BYTES, &n, &vkf, &bpt, why)) { free(row); return 0; }
+    if (sw) {
+        VkFormat of; unsigned ob; uint8_t *m = vk_swz_fmt(in, &of, &ob) ? malloc((size_t)n * ob) : NULL;
+        if (!m || !vk_swz_texels(in, sw, row, n, m)) { free(m); free(row); *why = "its decoded texels cannot be mapped (out of memory, or a format the CPU does not map)"; return 0; }
+        tb2d_put(c, im, m, n, ob, key); free(m);
+    } else tb2d_put(c, im, row, n, bpt, 0);
+    free(row);
     g_tb2d_bc_rows++; *ntex = n;
     return 1;
 }
@@ -2484,7 +2498,10 @@ VkBufferView vk_tbuf_view_2d(const tex_t *t, const view_t *vw, int as_float, int
     if (!f || !tf) { *why = form; return VK_NULL_HANDLE; }
     // a block-compressed texture (or one the device decodes on the CPU): its row 0 of level 0 is decoded on the CPU into texels in the decoder's format (vk_tex_bc_row0)
     int bc = tf->compressed || tf->dec, dep = !bc && tf->depth; VkFormat bcvf = VK_FORMAT_UNDEFINED; unsigned bcbpt = 0;
-    if (bc) { if (!(f->compressed || f->dec) || !vk_tex_bc_row_check(&t->d, &bcvf, &bcbpt, why)) { if (!*why) *why = form; return VK_NULL_HANDLE; } }
+    if (bc) { if (!(f->compressed || f->dec) || !vk_tex_bc_row_check(&t->d, &bcvf, &bcbpt, why)) { if (!*why) *why = form; return VK_NULL_HANDLE; }
+              // the view decides how the decoded bytes read: an sRGB BC view's as sRGB (its sampler returns linear values), a UNORM one's as UNORM, whatever the texture's own format
+              int vn = vw && vw->set_format ? vw->format : t->d.format, vsrgb = vn == 0x45 || vn == 0x46 || vn == 0x47 || vn == 0x48 || vn == 0x4e;
+              if (vsrgb && bcvf == VK_FORMAT_R8G8B8A8_UNORM) bcvf = VK_FORMAT_R8G8B8A8_SRGB; else if (!vsrgb && bcvf == VK_FORMAT_R8G8B8A8_SRGB) bcvf = VK_FORMAT_R8G8B8A8_UNORM; }
     else if (dep) {   // a depth texture: its depth, unless the texture or its view reads the stencil of a combined one
         if (!f->depth) { *why = form; return VK_NULL_HANDLE; }
         if (t->stencil || (vw && vw->set_dsmode && vw->dsmode == 1)) { *why = "it is read through its stencil (a texel buffer row holds a depth texture's depth)"; return VK_NULL_HANDLE; }
@@ -2492,7 +2509,9 @@ VkBufferView vk_tbuf_view_2d(const tex_t *t, const view_t *vw, int as_float, int
     else if (f->compressed || f->dec || f->depth || f->stencil || f->bpb != tf->bpb || !f->bpb) { *why = form; return VK_NULL_HANDLE; }
     VkComponentMapping sm = sample_swizzle(&f->swz, t, vw, 0); int sw[4] = {(int)sm.r, (int)sm.g, (int)sm.b, (int)sm.a};
     memcpy(vk_tb2d_sw, sw, sizeof sw);
-    if (bc && !swz_plain_in(sm, bcvf)) { *why = swzd; return VK_NULL_HANDLE; }
+    // a decoded row with a mapping, or of sRGB bytes: mapped on the CPU after the decode (vk_swz_texels) into its four-component format, sRGB bytes as linear halves (RGBA16F)
+    int bcmap = bc && (!swz_plain_in(sm, bcvf) || vk_swz_srgb(bcvf)); VkFormat bmvf = VK_FORMAT_UNDEFINED; unsigned bmbpt = 0;
+    if (bcmap && !vk_swz_fmt(bcvf, &bmvf, &bmbpt)) { *why = swzd; return VK_NULL_HANDLE; }
     // a mapping a colour texture's view cannot apply: its row read and mapped on the CPU from its guest storage (above) where that is its content, else mapped on the GPU from its
     // image (tb2d_swz_gpu); either in the formats vk_swz_fmt maps
     VkFormat dvf = VK_FORMAT_UNDEFINED, swvf = VK_FORMAT_UNDEFINED; unsigned dbytes = 0, swbpt = 0; int dconv = 0;
@@ -2516,10 +2535,10 @@ VkBufferView vk_tbuf_view_2d(const tex_t *t, const view_t *vw, int as_float, int
     if (im->tb2d_no) { *why = tb2d_why[im->tb2d_no]; return VK_NULL_HANDLE; }
     if (swz && !swz_cpu && !swz_init()) { im->tb2d_no = 5; *why = tb2d_why[5]; return VK_NULL_HANDLE; }
     int fl = !bc && !dep && as_float && tbuf_float_on() && tbuf_float_fmt(f);   // (tbuf_vkfmt's rule, for the view's format)
-    VkFormat vf = bc ? bcvf : dep ? dvf : swz ? (fl ? tbuf_float_twin(swvf) : swvf) : fl ? tbuf_float_twin(f->vk) : f->vk;
-    unsigned vbpb = bc ? bcbpt : dep ? dbytes : swz ? swbpt : f->bpb;   // the view's texel size
+    VkFormat vf = bc ? (bcmap ? bmvf : bcvf) : dep ? dvf : swz ? (fl ? tbuf_float_twin(swvf) : swvf) : fl ? tbuf_float_twin(f->vk) : f->vk;
+    unsigned vbpb = bc ? (bcmap ? bmbpt : bcbpt) : dep ? dbytes : swz ? swbpt : f->bpb;   // the view's texel size
     if (!bc && (uint64_t)im->w * vbpb > TB2D_BYTES) { if (!swz && !im->tb2d) im->tb2d_no = 1; *why = tb2d_why[1]; return VK_NULL_HANDLE; }   // (a BC row is capped at what the buffer holds)
-    uint64_t need = tb2d_size(bc ? (uint64_t)(t->d.width < TB2D_BYTES / bcbpt ? t->d.width : TB2D_BYTES / bcbpt) * bcbpt : (uint64_t)im->w * vbpb);   // (this view's row, and its zero tail)
+    uint64_t need = tb2d_size(bc ? (uint64_t)(t->d.width < TB2D_BYTES / vbpb ? t->d.width : TB2D_BYTES / vbpb) * vbpb : (uint64_t)im->w * vbpb);   // (this view's row, and its zero tail)
     if (im->tb2d && im->tb2d->size < need) tb2d_drop(im);   // (made for a narrower texel: made again, larger)
     struct vk_tb2d *c = im->tb2d; int k = 0;
     if (c) while (k < 2 && c->v[k] && c->vf[k] != vf) k++;
@@ -2539,9 +2558,10 @@ VkBufferView vk_tbuf_view_2d(const tex_t *t, const view_t *vw, int as_float, int
     }
     vk_tb2d_vkfmt = (int)vf;
     if (bc) {   // decoded again when the image's content changed (its cgen: a CPU fill of its storage), as tb2d_copy's rule; a block-compressed image is never written by the GPU
-        uint32_t nt = 0;
-        if ((c->key || c->cgen != im->cgen + 1) && !tb2d_bc_fill(c, t, im, &nt, why)) { im->tb2d_no = 3; return VK_NULL_HANDLE; }
-        vk_tb2d_how = TB2D_BC; vk_tb2d_texels = nt ? nt : (uint32_t)(t->d.width < TB2D_BYTES / bcbpt ? t->d.width : TB2D_BYTES / bcbpt);
+        uint32_t nt = 0, cap = TB2D_BYTES / vbpb;   // (texels: the view's row of them fits the buffer)
+        uint64_t key = bcmap ? 1 | (uint64_t)(sw[0] & 7) << 1 | (uint64_t)(sw[1] & 7) << 4 | (uint64_t)(sw[2] & 7) << 7 | (uint64_t)(sw[3] & 7) << 10 | (uint64_t)(uint32_t)bcvf << 16 : 0;
+        if ((c->key != key || c->cgen != im->cgen + 1) && !tb2d_bc_fill(c, t, im, bcvf, bcmap ? sw : NULL, key, (size_t)cap * bcbpt, &nt, why)) { im->tb2d_no = 3; return VK_NULL_HANDLE; }
+        vk_tb2d_how = TB2D_BC; vk_tb2d_texels = nt ? nt : (uint32_t)(t->d.width < cap ? t->d.width : cap);
         g_tb2d_binds++; c->used = ++g_tb2d_tick; *cls = 0;   // (decoded texels are float / unorm)
         return c->v[k];
     }
