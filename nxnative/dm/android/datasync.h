@@ -565,9 +565,11 @@ static void ds_drop(const ds_ctx *c, int fd, int64_t off, int64_t len) {   // pa
 // does nothing: the app's FUSE pages are written through at once and the dirty pages are the lower file's, in the daemon's write. Measured on a Retroid Pocket 6
 // downloading Romance of the Three Kingdoms 8 Remake (1.0.1-6, 2026-11-28): Dirty grew by about 13 MB/s to 343 MB in 30 s with "sync_file_range" logged. fdatasync
 // reaches the lower file (FUSE_FSYNC: the daemon fsyncs it), so a piece on FUSE is waited for with it (internal storage's Android/data is f2fs bind-mounted: RANGE)
+static int ds_fuse_met;   // a piece went to the card through FUSE (fdatasync): the download's summary line names it
 static int ds_fuse(const ds_ctx *c, int fd) {
 #if defined(__linux__)
     struct statfs sf; if (fd < 0 || fstatfs(fd, &sf) || (unsigned long)sf.f_type != 0x65735546ul) return 0;
+    __atomic_store_n(&ds_fuse_met, 1, __ATOMIC_RELEASE);
     static int said; if (!__atomic_exchange_n(&said, 1, __ATOMIC_ACQ_REL)) DS_LOG(c, "data: the data folder is behind FUSE (an SD card through MediaProvider): its files go to the card with fdatasync at each step (sync_file_range does nothing there)");
     return 1;
 #else
@@ -1194,7 +1196,7 @@ out:
 #ifdef _WIN32
         const char *way = "?";
 #else
-        int m = __atomic_load_n(&ds_wb_g, __ATOMIC_ACQUIRE); const char *way = m == DS_WB_RANGE ? "sync_file_range" : m == DS_WB_SYNC ? DS_FSYNC_NAME : "the system's write-back";
+        int m = __atomic_load_n(&ds_wb_g, __ATOMIC_ACQUIRE); const char *way = m == DS_WB_RANGE ? (__atomic_load_n(&ds_fuse_met, __ATOMIC_ACQUIRE) ? "fdatasync: the folder is behind FUSE" : "sync_file_range") : m == DS_WB_SYNC ? DS_FSYNC_NAME : "the system's write-back";
 #endif
         DS_LOG(c, "data: %.1f MB written to the card in %llu steps of up to %g MB (%s), %.1f s waited for it in all, the longest wait %lld ms", c->wb.bytes / 1048576.0,
                (unsigned long long)c->wb.steps, (c->wb_step ? c->wb_step : DS_WB_STEP) / 1048576.0, way, c->wb.wait_ns / 1e9, (long long)(c->wb.wait_max_ns / 1000000));
