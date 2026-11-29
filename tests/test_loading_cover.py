@@ -42,7 +42,9 @@ class LoadingCoverWiring(unittest.TestCase):
         self.assertLess(win.index('r = vkQueuePresentKHR(V.q, &pi);'), win.index('fork_presented(r);'))
         self.assertLess(win.index('pthread_mutex_unlock(&g_vk_queue_mu);', win.index('r = vkQueuePresentKHR(V.q, &pi);')), win.index('fork_presented(r);'), 'after the queue is let go')
         line = next(l for l in read('fork_draw_android.inc').splitlines() if l.startswith('static void fork_presented('))
-        self.assertIn('static int done; if (r >= 0 && !done) { done = 1; dm_cover_frame(); }', line, 'once, and only for a present the display took')
+        self.assertIn('static int n; if (r >= 0 && n < FORK_COVER_PRESENTS && ++n == FORK_COVER_PRESENTS) dm_cover_frame(); }', line,
+                      'once, at the third present the display took (a game presents one blank frame, then can spend seconds in its next)')
+        self.assertIn('#define FORK_COVER_PRESENTS 3', read('fork_draw_android.inc'))
         self.assertIn('__attribute__((weak)) void dm_cover_frame(void) {}', read('fork_draw_android.inc'))
 
     def test_frame_signal_calls_no_java(self):

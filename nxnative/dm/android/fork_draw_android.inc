@@ -7,10 +7,13 @@ __attribute__((weak)) int dm_menu_exit(float *f, int *chosen) { *f = 0; *chosen 
 __attribute__((weak)) unsigned dm_menu_exit_ver(void) { return 0; }
 __attribute__((weak)) int dm_cloud_mark(int64_t *age_ms) { (void)age_ms; return 0; }   // savecloud_android.c: the corner note (savecloud.h)
 __attribute__((weak)) void dm_cover_frame(void) {}   // loading_cover_android.c: the game's first frame is on the display
-// present_window, after vkQueuePresentKHR (the present thread, under g_present_mu): the first present the display took hides the loading cover. Not g_presents' first:
-// a frame with no image or never drawn into is counted but not shown (mtl_present), and the window keeps the launcher's frame until a real present. Once: a flag here
-// and one atomic and one write in dm_cover_frame, nothing per frame
-static void fork_presented(VkResult r) { static int done; if (r >= 0 && !done) { done = 1; dm_cover_frame(); } }
+// present_window, after vkQueuePresentKHR (the present thread, under g_present_mu): the third present the display took hides the loading cover. Not g_presents' first:
+// a frame with no image or never drawn into is counted but not shown (mtl_present), and the window keeps the launcher's frame until a real present. Not the first one
+// either: Romance of the Three Kingdoms XIV presents one frame 1 s after Start (its window's first, blank), then spends 3.75 s in its next frame registering 9,649
+// programs, and the cover hidden at that first present left those 3.75 s frozen (Retroid Pocket 6, 1.0.10-10). The third present comes once frames flow (a game
+// that is already drawing has it ~50 ms after the first). Counted here, then one atomic and one write in dm_cover_frame, nothing per frame after it
+#define FORK_COVER_PRESENTS 3
+static void fork_presented(VkResult r) { static int n; if (r >= 0 && n < FORK_COVER_PRESENTS && ++n == FORK_COVER_PRESENTS) dm_cover_frame(); }
 static uint32_t ov_tex_rows(void);   // (gfx_vk_present.c, below)
 static void ov_rect(VkCommandBuffer cb, float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1, float alpha);
 
