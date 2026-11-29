@@ -66,7 +66,7 @@ static int g_x_listpasses;
 static int g_c2fast = 1;   // DM_VK_C2_FAST (x_read; drv_shared)
 static int g_tex3d_copy = 1;   // DM_VK_TEX3D_COPY (x_read; tex_desc_for): a 2D texture a sampled binding declares a 3D image over is read through its 3D copy (gfx_vk_tex.c as3d_get)
 static int g_tex_shape_copy = 1;   // DM_VK_TEX_SHAPE_COPY (x_read; tex_desc_for): a sampled 1D, 2D or cube binding over a texture of another kind reads its copy in that shape where Vulkan has no such view (gfx_vk_tex.c shp_get)
-static int g_tbuf2d_copy = 1;   // DM_VK_TBUF_2D_COPY (x_read; tbuf_desc_for): a 1D or 2D texture under a sampled texel buffer binding is read through a copy of its row 0 (gfx_vk_tex.c vk_tbuf_view_2d)
+static int g_tbuf2d_copy = 1;   // DM_VK_TBUF_2D_COPY (x_read; tbuf_desc_for): a texture (1D, 2D, 3D, an array or a cube) under a sampled texel buffer binding is read through a copy of its row 0 (gfx_vk_tex.c vk_tbuf_view_2d)
 // c2 by its slots (DM_VK_C2_FAST, live, default on): a c2 segment (bank != 0, not the slot-index form) is S.tex / S.img / S.samp of its stage and nothing else,
 // and only bind_handles_rec changes those, so it keeps g_c2h[st], an order-free hash of every non-zero slot (O(1) a bind). drv_shared then finds an equal
 // segment by that hash instead of building 4 KB and hashing 2.4 KB of it for every draw whose bindings changed (Sifu's bindless pool shaders all read c2:
@@ -251,7 +251,7 @@ static void x_read(void) { cpu_ready_config(); { const char *e = getenv("DM_VK_D
     { const char *e = getenv("DM_VK_C2_FAST"); g_c2fast = !(e && !atoi(e)); }   // c2 segments found by their slots' hash (drv_shared); on unless DM_VK_C2_FAST=0
     { const char *e = getenv("DM_VK_TEX3D_COPY"); g_tex3d_copy = !(e && !atoi(e)); }   // 3D copies of 2D textures for 3D bindings (tex_desc_for); on unless DM_VK_TEX3D_COPY=0
     { const char *e = getenv("DM_VK_TEX_SHAPE_COPY"); g_tex_shape_copy = !(e && !atoi(e)); }   // copies in another shape for 1D, 2D and cube bindings (tex_desc_for); on unless DM_VK_TEX_SHAPE_COPY=0
-    { const char *e = getenv("DM_VK_TBUF_2D_COPY"); g_tbuf2d_copy = !(e && !atoi(e)); }   // row copies of 1D and 2D textures for texel buffer bindings (tbuf_desc_for); on unless DM_VK_TBUF_2D_COPY=0
+    { const char *e = getenv("DM_VK_TBUF_2D_COPY"); g_tbuf2d_copy = !(e && !atoi(e)); }   // row copies of textures for texel buffer bindings (tbuf_desc_for); on unless DM_VK_TBUF_2D_COPY=0
     if (g_x_listpasses) { g_x_listpasses = 0; setenv("DM_VK_TRACE_PASS", "-1", 1); }
     const char *tp = getenv("DM_VK_TRACE_PASS"); g_x_tracepass = tp ? atoi(tp) : -1;
     { const char *e = getenv("DM_VK_ORDER_KEEP"); g_order_keep = e ? atoi(e) != 0 : DM_GAME_ORDER_KEEP; g_order_pending = g_order_check = 0;

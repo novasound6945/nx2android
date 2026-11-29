@@ -106,6 +106,7 @@ void vk_defer_free_buffer(VkBuffer b, VkDeviceMemory m);   // destroyed once the
 void vk_defer_free_image(VkImage i, VkDeviceMemory m);
 VkDeviceMemory vk_image_memory(const VkMemoryRequirements *req, uint32_t type, VkDeviceSize *off, void **sub);   // NULL on failure; *sub: a slot of a shared block, or NULL (memory of its own)
 void vk_defer_free_image_sub(VkImage i, void *sub);
+void vk_defer_free_buffer_sub(VkBuffer b, void *sub);   // a buffer bound in a slot of a shared block (vk_image_memory's *sub): destroyed, then its slot freed, once the GPU has passed the current submission
 void vk_defer_free_view(VkImageView v);
 void vk_defer_free_bview(VkBufferView v);   // a texel buffer view, destroyed when this submission completes
 VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout l);    // from this submission's descriptor pools
@@ -136,6 +137,7 @@ struct vkimg {
     uint64_t pkg_vgen; int pkg_sparse;   // a texture of a sparse virtual pool (read through its page table, nvn_sparse_copy): the mapping generation at its upload
     uint64_t used;                  // the present it was last looked up at (vk_tex: evict_overlaps)
     int looked;                     // looked up inside a submission once (vk_tex: its first use, when its content is decided; a lookup outside one records nothing)
+    uint64_t img_look;              // a texture of the IMAGE first-use path (gfx_vk_tex.c cpu_image_first_use): the present + 1 its storage was last looked at (cpu_content_ask), 0 never
     uint64_t rt_last, rt_frames;     // as an attachment: 1 + the present it was last drawn in, and in how many presents in a row up to it (gfx_vk_exec.c async_pipe)
     uint64_t fdz_frame;             // depth images: 1 + the present at which a fragment shader that replaces depth last wrote it (gfx_vk_exec.c fdz)
     int gpu_w;                      // the GPU wrote it: an attachment, a storage image, a copy or clear destination (gfx_vk_exec.c); lin_copy keeps that until the CPU writes its storage
@@ -160,14 +162,16 @@ struct vkimg {
     struct vkimg *ovl[8]; int novl;   // the other images over some of the same memory (a texture of another description over it: on the Switch it sees these texels)
     uint64_t wseq, rseen;             // when it was last rendered to (gfx_vk_tex.c g_wseq); the newest overlapping write already reported
     uint64_t vk_bytes;                // its memory as the driver sized it (gfx_vk_tex.c vk_tex_mem: the [mem] line)
+    uint64_t cp_bytes;                // the memory of the copies it is read through (as3d, shp, tb2d below), as the driver sized it: added to and taken from atomically as they come and go
+                                      // (gfx_vk_tex.c cp_bytes), so vk_tex_mem and the histogram read a number under g_img_mu while the replay thread makes or evicts copies without it
     uint64_t cgen;                    // its content's generation: one more at each fill recorded on the CPU's side (an upload, a linear copy, a movie frame, the first-use clear; gfx_vk_tex.c)
     vkimg_t *as3d;                    // a 1D, 2D or cube image (or an array of them) a shader declares a 3D image over: its copy, one layer of it as a 3D image of depth 1 (gfx_vk_tex.c "3D reads of 2D textures"; a depth image's in a colour format of its depth), freed with it
     uint64_t as3d_cgen, as3d_frame, as3d_up;   // such a copy: its image's cgen + 1, the present + 1 and the upload command buffer (g_up_gen) at its last copy into it (0: never copied)
     uint32_t as3d_layer;              // and the layer of its image it holds
     int as3d_no;                      // why the image has no such copy (gfx_vk_tex.c as3d_why), 0 none refused
-    vkimg_t *shp;                     // an image a sampled binding of another kind reads where Vulkan has no view of it (a 2D one over a 3D or 1D image, a 1D one over a 2D, 3D or cube one, a cube one over a
-                                      // square 2D one): its copy in that shape (gfx_vk_tex.c "reads in another shape"; one at a time, another shape replaces it), freed with it
-    uint8_t shp_kind, shp_no[5];      // that copy's shape (gfx_vk_tex.c SHP_*), and why the image has none in each shape (gfx_vk_tex.c shp_why), 0 none refused
+    vkimg_t *shp[5];                  // an image a sampled binding of another kind reads where Vulkan has no view of it (a 2D one over a 3D or 1D image, a 1D one over a 2D, 3D or cube one, a cube one over a
+                                      // square 2D one): its copy in each shape it is read in, by shape (gfx_vk_tex.c "reads in another shape": SHP_*, [0] none; kept, none replaced), freed with it
+    uint8_t shp_no[5];                // why the image has no copy in each shape (gfx_vk_tex.c shp_why), 0 none refused
     struct vk_tb2d *tb2d;             // an image a shader reads as a texel buffer: its row 0 of level 0 in a buffer (gfx_vk_tex.c "texel buffer reads of textures"), freed with it
     int tb2d_no;                      // why the image has no such copy (gfx_vk_tex.c tb2d_why), 0 none refused
 };
@@ -196,8 +200,8 @@ extern __thread const char *vk_view_shp, *vk_view_noshp;   // the last vk_tex_vi
 // variants (0 float, 1 uint, 2 sint). VK_NULL_HANDLE where there is none, and *why says why
 VkBufferView vk_tbuf_view_2d(const tex_t *t, const view_t *v, int as_float, int *cls, const char **why);
 extern uint64_t g_tb2d_made, g_tb2d_copies, g_tb2d_binds, g_tb2d_evicted;   // such copies made, copies into them recorded, views of them handed out, and copies evicted for room (gfx_vk_exec.c tbuf_desc_for's lines)
-extern uint64_t g_tb2d_bc_rows, g_tb2d_swz_rows, g_tb2d_depth_rows;   // of the copies: rows of block-compressed textures decoded on the CPU, rows channel-mapped on the CPU, rows of a depth texture's depth
-enum { TB2D_GPU, TB2D_BC, TB2D_SWZ, TB2D_DEPTH };   // how vk_tbuf_view_2d's row is filled: copied by the GPU, decoded from blocks on the CPU, read and channel-mapped on the CPU, a depth texture's depth as floats
+extern uint64_t g_tb2d_bc_rows, g_tb2d_swz_rows, g_tb2d_depth_rows, g_tb2d_swz_gpu_rows;   // of the copies: rows of block-compressed textures decoded on the CPU, rows channel-mapped on the CPU, rows of a depth texture's depth, rows channel-mapped on the GPU
+enum { TB2D_GPU, TB2D_BC, TB2D_SWZ, TB2D_DEPTH, TB2D_SWZ_GPU };   // how vk_tbuf_view_2d's row is filled: copied by the GPU, decoded from blocks on the CPU, read and channel-mapped on the CPU, a depth texture's depth as floats, copied and channel-mapped on the GPU
 extern __thread uint32_t vk_tb2d_texels; extern __thread int vk_tb2d_vkfmt, vk_tb2d_how;   // the last vk_tbuf_view_2d's row: its texels, the view's VkFormat (0: no view) and how it is filled (TB2D_*)
 VkFormat vk_int_fmt(uint32_t bytes, int sint);   // the uint (or sint) format of a texel size (1, 2, 4, 8, 16 bytes) that can be stored into; VK_FORMAT_UNDEFINED when none (gfx_vk_tex.c)
 void vk_watch(const vkimg_t *im, const char *what);   // DM_VK_WATCH (gfx_vk_exec.c)

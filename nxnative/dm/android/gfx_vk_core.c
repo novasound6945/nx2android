@@ -1696,7 +1696,7 @@ void vk_ev(int kind, uint64_t a, uint64_t b, uint64_t c) {
     e->open = g_fence + 1; e->a = a; e->b = b; e->c = c; e->tid = (uint32_t)gettid();
     __atomic_store_n(&e->kind, kind, __ATOMIC_RELEASE);
 }
-static const char *ev_free_kind(uint64_t k) { return k == 0 ? "buffer" : k == 1 ? "image" : k == 2 ? "image view" : k == 3 ? "buffer view" : k == 4 ? "image (block slot)" : "?"; }   // df_add's kinds
+static const char *ev_free_kind(uint64_t k) { return k == 0 ? "buffer" : k == 1 ? "image" : k == 2 ? "image view" : k == 3 ? "buffer view" : k == 4 ? "image (block slot)" : k == 6 ? "buffer (block slot)" : "?"; }   // df_add's kinds
 static void sub_note(uint64_t f, uint32_t ncb) {   // mtl_sub_commit, after the submit (under g_sub_lock)
     subrec_t *r = &g_subr[g_nsubr % SUBR_N]; struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
     *r = (subrec_t){f, (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec, __atomic_load_n(&g_cur_frame, __ATOMIC_RELAXED), (uint32_t)gettid(), ncb, g_sub_draws, g_sub_fast_draws, g_sub_links, g_sub_takeovers};
@@ -1750,6 +1750,7 @@ static void slot_recycle(vksub_t *s) {   // the GPU has passed this slot's last 
         if (d->kind == 0) { vkDestroyBuffer(V.dev, (VkBuffer)d->a, NULL); if (d->b) vkFreeMemory(V.dev, (VkDeviceMemory)d->b, NULL); }
         else if (d->kind == 1) { vkDestroyImage(V.dev, (VkImage)d->a, NULL); if (d->b) vkFreeMemory(V.dev, (VkDeviceMemory)d->b, NULL); }
         else if (d->kind == 4) { void img_sub_free_(void *); vkDestroyImage(V.dev, (VkImage)d->a, NULL); img_sub_free_(d->b); }
+        else if (d->kind == 6) { void img_sub_free_(void *); vkDestroyBuffer(V.dev, (VkBuffer)d->a, NULL); img_sub_free_(d->b); }
         else if (d->kind == 2) vkDestroyImageView(V.dev, (VkImageView)d->a, NULL);
         else if (d->kind == 3) vkDestroyBufferView(V.dev, (VkBufferView)d->a, NULL);
         else if (d->kind == 5) vkDestroyPipeline(V.dev, (VkPipeline)d->a, NULL);
@@ -1840,7 +1841,7 @@ void *vk_scratch(VkDeviceSize n, VkDeviceSize align, VkBuffer *buf, VkDeviceSize
 // Animal Crossing: New Horizons' release build (SIGSEGV in df_add: one thread had set capdf, the other wrote through the df still NULL). g_df_mu is above slot_recycle
 static pthread_t g_sub_thread; static int g_recycling = -1;   // (under g_df_mu) the thread recording the open submission; the slot mtl_sub_begin is recycling
 static void df_add(int kind, void *a, void *b) {
-    // DM_VK_X_LEAK=<mask> (live, debugging): the kinds whose bit is set (1 buffers, 2 images, 4 image views, 8 buffer views, 16 images in a block's slot) are never destroyed,
+    // DM_VK_X_LEAK=<mask> (live, debugging): the kinds whose bit is set (1 buffers, 2 images, 4 image views, 8 buffer views, 16 images in a block's slot, 64 buffers in one) are never destroyed,
     // so no handle value is used twice (a cache keyed by a handle cannot meet a new object at an old address). Memory grows: for A/B runs only
     { const char *e = getenv("DM_VK_X_LEAK"); if (e && (atoi(e) >> kind & 1)) { static int n; if (!n++) VKLOG("[RED] DM_VK_X_LEAK=%s: freed Vulkan objects of those kinds are leaked", e); return; } }
     pthread_mutex_lock(&g_df_mu);
@@ -1865,6 +1866,7 @@ static void df_add(int kind, void *a, void *b) {
         if (kind == 0) { vkDestroyBuffer(V.dev, (VkBuffer)a, NULL); if (b) vkFreeMemory(V.dev, (VkDeviceMemory)b, NULL); }
         else if (kind == 1) { vkDestroyImage(V.dev, (VkImage)a, NULL); if (b) vkFreeMemory(V.dev, (VkDeviceMemory)b, NULL); }
         else if (kind == 4) { void img_sub_free_(void *); vkDestroyImage(V.dev, (VkImage)a, NULL); img_sub_free_(b); }
+        else if (kind == 6) { void img_sub_free_(void *); vkDestroyBuffer(V.dev, (VkBuffer)a, NULL); img_sub_free_(b); }
         else if (kind == 2) vkDestroyImageView(V.dev, (VkImageView)a, NULL);
         else if (kind == 5) vkDestroyPipeline(V.dev, (VkPipeline)a, NULL);
         else vkDestroyBufferView(V.dev, (VkBufferView)a, NULL);
@@ -1873,7 +1875,9 @@ static void df_add(int kind, void *a, void *b) {
 // Image memory. Small images share blocks: each allocation the driver makes is a mapping of the process (Adreno maps them all), and a game with thousands of textures
 // ran towards the kernel's per-process mapping limit (Xenoblade Chronicles 3: about 9,400 driver mappings in its first area, 2,216 of them 172 KB). Images up to
 // IMG_SLOT_MAX take a slot of a block (64 slots, 2 MB to IMG_BLOCK bytes), in size classes 2^(k/2) x 4 KB apart (a slot is at most 41% larger than the image); larger ones, or
-// ones that need more than 4 KB alignment, get memory of their own
+// ones that need more than 4 KB alignment, get memory of their own. The texel buffer rows of gfx_vk_tex.c ("texel buffer reads of textures": up to 256 buffers of 8 to 64 KB)
+// take slots too, freed through vk_defer_free_buffer_sub. A buffer is a linear resource beside the images' optimal ones, which bufferImageGranularity keeps apart: a block
+// holds one class, and theirs (8 KB and up) are multiples of 4 KB, so the caller shares blocks only where the device's granularity is at most 4 KB (gfx_vk_tex.c tb2d_new)
 enum { IMG_CLASSES = 18, IMG_BLOCK = 32 << 20 };
 #define IMG_SLOT_MAX ((VkDeviceSize)2 << 20)
 typedef struct imgblk { VkDeviceMemory m; uint32_t type, cls, nslot, nfree; uint64_t bits[128]; struct imgblk *next; } imgblk;   // bits: 1 = slot free
@@ -1908,6 +1912,7 @@ static void img_sub_free(imgsub *s) {   // the slot is free again; blocks are ke
 }
 void vk_defer_free_buffer(VkBuffer b, VkDeviceMemory m) { df_add(0, (void *)b, (void *)m); }
 void vk_defer_free_image_sub(VkImage i, void *sub) { df_add(4, (void *)i, sub); }
+void vk_defer_free_buffer_sub(VkBuffer b, void *sub) { df_add(6, (void *)b, sub); }
 void img_sub_free_(void *s) { img_sub_free((imgsub *)s); }
 void vk_defer_free_image(VkImage i, VkDeviceMemory m) { df_add(1, (void *)i, (void *)m); }
 void vk_defer_free_view(VkImageView v) { df_add(2, (void *)v, NULL); }

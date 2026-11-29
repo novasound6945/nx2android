@@ -1,0 +1,28 @@
+#version 450
+// A texture row's channel mapping applied on the GPU (gfx_vk_tex.c "texel buffer reads of textures", stage_swz): a colour texture with a mapping under a texel buffer binding whose
+// content is only on the GPU's side (it draws into it, or its storage is none the CPU reads), which a texel buffer view cannot apply. Its row 0 of level 0, copied into the buffer
+// as the image holds it (n texels of nc components of cb bytes, packed, from word src), becomes n texels of four components of cb bytes from word dst: component c is what 4 bits
+// of sel (at 4 * c) say, 0 to 3 the texel's component at that place in memory, 4 zero, 5 one's bits (one). Bits are moved, never converted: the codes are vk_swz_codes's, the
+// table vk_swz_texels maps a row by on the CPU, so both write the same bytes (a UNORM, SNORM, float or integer component alike; tests/test_vk_small_tex.py runs this file's
+// functions as C against vk_swz_texels). A texel buffer view of four components of the component type reads the mapped texel
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer Words { uint w[]; };
+layout(push_constant) uniform P { uint n, src, dst, nc, cb, sel, one; } p;
+uint comp(uint at) {   // the component of cb bytes (1, 2 or 4: never across a word) at byte at of the buffer
+    uint v = w[at >> 2];
+    return p.cb == 4u ? v : p.cb == 2u ? (v >> ((at & 2u) * 8u)) & 0xffffu : (v >> ((at & 3u) * 8u)) & 0xffu;
+}
+void main() {
+    uint i = gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u + gl_GlobalInvocationID.x;   // rows of groups past 65,535
+    if (i >= p.n) return;
+    uint base = p.src * 4u + i * p.nc * p.cb;
+    uint v[4];
+    for (uint c = 0u; c < 4u; c++) {
+        uint s = (p.sel >> (4u * c)) & 15u;
+        v[c] = s < 4u ? comp(base + s * p.cb) : s == 5u ? p.one : 0u;
+    }
+    uint o = p.dst + i * p.cb;   // (four components of cb bytes: cb words)
+    if (p.cb == 4u) { w[o] = v[0]; w[o + 1u] = v[1]; w[o + 2u] = v[2]; w[o + 3u] = v[3]; }
+    else if (p.cb == 2u) { w[o] = v[0] | v[1] << 16; w[o + 1u] = v[2] | v[3] << 16; }
+    else w[o] = v[0] | v[1] << 8 | v[2] << 16 | v[3] << 24;
+}

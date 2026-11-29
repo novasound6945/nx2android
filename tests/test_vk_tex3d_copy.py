@@ -53,8 +53,9 @@ static const vkfmt_t D16F = {.vk = VK_FORMAT_D16_UNORM, .kind = 1, .bpb = 2, .bw
 static const vkfmt_t D24S8F = {.vk = VK_FORMAT_D24_UNORM_S8_UINT, .kind = 1, .bpb = 4, .bw = 1, .bh = 1, .depth = 1, .stencil = 1}, S8F = {.vk = VK_FORMAT_S8_UINT, .kind = 1, .bpb = 1, .bw = 1, .bh = 1, .stencil = 1, .is_int = 1};
 static const vkfmt_t R16F_ = {.vk = VK_FORMAT_R16_UNORM, .kind = 1, .bpb = 2, .bw = 1, .bh = 1}, R32F_ = {.vk = VK_FORMAT_R32_SFLOAT, .kind = 1, .bpb = 4, .bw = 1, .bh = 1};
 static const vkfmt_t BC7F = {.vk = VK_FORMAT_BC7_UNORM_BLOCK, .kind = 1, .bpb = 16, .bw = 4, .bh = 4, .compressed = 1};
+static const vkfmt_t BC1DEC = {.vk = VK_FORMAT_R8G8B8A8_UNORM, .kind = 1, .bpb = 8, .bw = 4, .bh = 4, .dec = 1, .dbpp = 4};   // (BC1 decoded on the CPU at its upload: its image holds texels)
 static const vkfmt_t *vk_fmt(int f) {   // (gfx_vk_tex.c's table, for the formats this harness binds)
-    switch (f) { case 0x31: return &S8F; case 0x32: return &D16F; case 0x34: return &D32F; case 0x35: return &D24S8F; case 0x06: return &R16F_; case 0x0A: return &R32F_; case 0x4d: return &BC7F; default: return &RGBA8; } }
+    switch (f) { case 0x31: return &S8F; case 0x32: return &D16F; case 0x34: return &D32F; case 0x35: return &D24S8F; case 0x06: return &R16F_; case 0x0A: return &R32F_; case 0x4d: return &BC7F; case 0x42: return &BC1DEC; default: return &RGBA8; } }
 static VkFormat vk_int_fmt(uint32_t bytes, int sint) { (void)bytes; (void)sint; return VK_FORMAT_UNDEFINED; }
 // the texture being bound: its registration and the image vk_tex finds for it
 static tex_t cur_tex; static vkimg_t *cur_im; static int sub_open = 1; static const view_t *cur_view;   // (cur_view: the registration's texture view, NULL none)
@@ -102,6 +103,7 @@ static void vk_defer_free_image_sub(VkImage i, void *sub) { (void)sub; freed_img
 static void vk_defer_free_view(VkImageView v) { freed_view[nfreed_view++] = v; }
 static void vk_defer_free_bview(VkBufferView v) { (void)v; assert(!"no texel buffer row copy in this harness (img_drop: tb2d_drop)"); }
 static void vk_defer_free_buffer(VkBuffer b, VkDeviceMemory m) { (void)b; (void)m; assert(!"no texel buffer row copy in this harness (img_drop: tb2d_drop)"); }
+static void vk_defer_free_buffer_sub(VkBuffer b, void *sub) { (void)b; (void)sub; assert(!"no texel buffer row copy in this harness (img_drop: tb2d_drop)"); }
 static void vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice p, VkFormat f, VkFormatProperties *o) { (void)p; (void)f; *o = (VkFormatProperties){.optimalTilingFeatures = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT}; }
 static VkImageViewCreateInfo last_view; static int nview;
 static VkResult vkCreateImageView(VkDevice d, const VkImageViewCreateInfo *ci, const VkAllocationCallbacks *a, VkImageView *out) {
@@ -200,6 +202,7 @@ int main(void) {
     assert(last_view.image == sh->img && last_view.viewType == VK_IMAGE_VIEW_TYPE_3D && last_view.format == VK_FORMAT_R8G8B8A8_UNORM && last_view.subresourceRange.layerCount == 1);
     VkImageView v3 = ii.imageView; assert(v3 && !ndummy && !g_desc_misfit && !nred && ii.sampler == (VkSampler)(uintptr_t)99);
     assert(g_as3d_made == 1 && g_as3d_copies == 1 && g_as3d_binds == 1);
+    assert(a->cp_bytes == sh->vk_bytes && sh->vk_bytes == 256);   // (its memory in its image's count of copies, which the [mem] line reads: cp_bytes)
     assert(logged("shader ae839f0c53f1f54c binding 3 (slot 9) declares a 3D image over texture id 10670 (nvn format 0x25 target 1 8x8x1, 1 levels)", "3D copy of depth 1 of its layer 0 (256 bytes; 1 copies made); sampler 0: wrap 1 1 4"));
     assert(strstr(last_log(), "3D bindings over 2D textures: 1 reads") && strstr(last_log(), "1 copies into them recorded (0.0 MB)") && g_as3d_bytes == 256);
     // 2. bound again in the same submission: the view cache answers, nothing is recorded or made
@@ -372,7 +375,7 @@ int main(void) {
     nred = 0; c = ncreate; mis = g_desc_misfit;
     vkimg_t *t3d = image2d(8, 8, 2, 2048); t3d->d = 4; t3d->vtype = VK_IMAGE_VIEW_TYPE_3D; t3d->target = NVN_TEXTURE_TARGET_3D; use(t3d, NVN_TEXTURE_TARGET_3D); cur_tex.d.depth = 4; submission();
     ii = bindd(1, 0, 0, 0);
-    vkimg_t *s2 = t3d->shp; assert(s2 && t3d->shp_kind == 1 && ncreate == c + 1 && ii.imageView != dummy_last && g_desc_misfit == mis && !nred);
+    vkimg_t *s2 = t3d->shp[1]; assert(s2 && ncreate == c + 1 && ii.imageView != dummy_last && g_desc_misfit == mis && !nred);
     assert(made_ci.imageType == VK_IMAGE_TYPE_2D && made_ci.extent.width == 8 && made_ci.extent.height == 8 && made_ci.extent.depth == 1 && made_ci.arrayLayers == 1 && made_ci.mipLevels == 2 && made_nlist == 2);
     assert(nev == 3 && ev[0].op == 'B' && ev[1].op == 'P' && ev[1].img == s2->img && ev[2].op == 'C' && copy_src == t3d->img && copy_dst == s2->img && copy_n == 2);
     assert(copy_r[1].srcSubresource.mipLevel == 1 && copy_r[1].srcOffset.z == 0 && copy_r[1].extent.width == 4 && copy_r[1].extent.depth == 1 && copy_r[1].dstSubresource.baseArrayLayer == 0);
@@ -381,62 +384,87 @@ int main(void) {
     //     a 2D-array binding over it: the same copy through a 2D-array view
     ii = bindd(1, 1, 0, 0); assert(ii.imageView != dummy_last && last_view.image == s2->img && last_view.viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY && ncreate == c + 1 && !nred);
     //     the GPU writes the 3D texture: copied again once a present, and the copy says so (gpu_w: vk_tex_one_value then refuses it)
-    t3d->gpu_w = 1; g_tex_frame++; submission(); ii = bindd(1, 0, 0, 0); assert(copies_since(0) == 1 && s2->gpu_w == 1 && t3d->shp == s2);
-    //     a 1D binding over it: row 0 of slice 0 as a 1D copy through the scratch buffer, which replaces the 2D one (one copy an image), freed once the GPU is past this submission
-    VkImage s2img = s2->img; int fi = nfreed_img; submission(); ii = bindd(0, 0, 0, 0);
-    vkimg_t *s1 = t3d->shp; assert(s1 && t3d->shp_kind == 3 && nfreed_img == fi + 1 && freed_img[fi] == s2img && ii.imageView != dummy_last && !nred);
+    t3d->gpu_w = 1; g_tex_frame++; submission(); ii = bindd(1, 0, 0, 0); assert(copies_since(0) == 1 && s2->gpu_w == 1 && t3d->shp[1] == s2);
+    //     a 1D binding over it: row 0 of slice 0 as a 1D copy through the scratch buffer, beside the 2D one (one copy a shape: nothing freed, no view dropped)
+    int fi = nfreed_img; uint64_t tg = g_tex_gen; submission(); ii = bindd(0, 0, 0, 0);
+    vkimg_t *s1 = t3d->shp[3]; assert(s1 && s1 != s2 && t3d->shp[1] == s2 && nfreed_img == fi && g_tex_gen == tg && ii.imageView != dummy_last && !nred);
+    assert(t3d->cp_bytes == s1->vk_bytes + s2->vk_bytes);
     assert(made_ci.imageType == VK_IMAGE_TYPE_1D && made_ci.extent.width == 8 && made_ci.extent.height == 1 && made_ci.arrayLayers == 1 && made_ci.mipLevels == 2);
     assert(nev == 4 && ev[2].op == 'Z' && ev[2].img == t3d->img && ev[3].op == 'U' && ev[3].img == s1->img && dz_n == 2 && !dz_conv && dz_r[0].imageExtent.width == 8 && dz_r[0].imageExtent.height == 1);
     assert(dz_r[1].bufferOffset == 32 && dz_r[1].imageExtent.width == 4 && dz_r[1].imageSubresource.mipLevel == 1 && dz_r[0].imageOffset.z == 0 && last_view.viewType == VK_IMAGE_VIEW_TYPE_1D);
     //     a 2D binding over a 1D texture: its row as 2D rows one texel high; a 2D-array binding over a 1D array: a 2D array of them (layer by layer)
     vkimg_t *r1 = image2d(64, 1, 1, 256); r1->vtype = VK_IMAGE_VIEW_TYPE_1D; r1->target = NVN_TEXTURE_TARGET_1D; use(r1, NVN_TEXTURE_TARGET_1D); submission(); ii = bindd(1, 0, 0, 0);
-    assert(r1->shp && r1->shp_kind == 2 && made_ci.imageType == VK_IMAGE_TYPE_2D && made_ci.extent.width == 64 && made_ci.extent.height == 1 && last_view.viewType == VK_IMAGE_VIEW_TYPE_2D && ev[2].op == 'Z' && ev[3].op == 'U');
+    assert(r1->shp[2] && made_ci.imageType == VK_IMAGE_TYPE_2D && made_ci.extent.width == 64 && made_ci.extent.height == 1 && last_view.viewType == VK_IMAGE_VIEW_TYPE_2D && ev[2].op == 'Z' && ev[3].op == 'U');
     vkimg_t *ra = image2d(16, 1, 1, 256); ra->layers = 3; ra->vtype = VK_IMAGE_VIEW_TYPE_1D_ARRAY; ra->target = NVN_TEXTURE_TARGET_1D_ARRAY; use(ra, NVN_TEXTURE_TARGET_1D_ARRAY); submission(); ii = bindd(1, 1, 0, 0);
-    assert(ra->shp && made_ci.arrayLayers == 3 && dz_n == 3 && dz_r[2].imageSubresource.baseArrayLayer == 2 && dz_r[2].bufferOffset == 128 && up_r[2].imageSubresource.baseArrayLayer == 2);
+    assert(ra->shp[2] && made_ci.arrayLayers == 3 && dz_n == 3 && dz_r[2].imageSubresource.baseArrayLayer == 2 && dz_r[2].bufferOffset == 128 && up_r[2].imageSubresource.baseArrayLayer == 2);
     assert(last_view.viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY && last_view.subresourceRange.layerCount == 3 && !nred);
     //     a 1D binding over a 2D texture: row 0; a 1D-array binding over a 2D array: row 0 of each layer; a 1D binding over a cube: row 0 of face 0 (a 1D array of the six faces' rows)
     vkimg_t *p2 = image2d(16, 8, 1, 512); use(p2, NVN_TEXTURE_TARGET_2D); submission(); ii = bindd(0, 0, 0, 0);
-    assert(p2->shp && p2->shp_kind == 3 && made_ci.imageType == VK_IMAGE_TYPE_1D && made_ci.extent.width == 16 && dz_r[0].imageExtent.width == 16 && dz_r[0].imageExtent.height == 1 && !dz_r[0].imageOffset.y);
+    assert(p2->shp[3] && made_ci.imageType == VK_IMAGE_TYPE_1D && made_ci.extent.width == 16 && dz_r[0].imageExtent.width == 16 && dz_r[0].imageExtent.height == 1 && !dz_r[0].imageOffset.y);
     assert(last_view.viewType == VK_IMAGE_VIEW_TYPE_1D && ii.imageView != dummy_last);
     vkimg_t *pa = image2d(8, 8, 1, 1024); pa->layers = 4; pa->vtype = VK_IMAGE_VIEW_TYPE_2D_ARRAY; pa->target = NVN_TEXTURE_TARGET_2D_ARRAY; use(pa, NVN_TEXTURE_TARGET_2D_ARRAY); submission(); ii = bindd(0, 1, 0, 0);
-    assert(pa->shp && made_ci.arrayLayers == 4 && dz_n == 4 && last_view.viewType == VK_IMAGE_VIEW_TYPE_1D_ARRAY && last_view.subresourceRange.layerCount == 4);
+    assert(pa->shp[3] && made_ci.arrayLayers == 4 && dz_n == 4 && last_view.viewType == VK_IMAGE_VIEW_TYPE_1D_ARRAY && last_view.subresourceRange.layerCount == 4);
     vkimg_t *pc = image2d(8, 8, 1, 1536); pc->layers = 6; pc->vtype = VK_IMAGE_VIEW_TYPE_CUBE; pc->target = NVN_TEXTURE_TARGET_CUBEMAP; pc->cflags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     use(pc, NVN_TEXTURE_TARGET_CUBEMAP); submission(); ii = bindd(0, 0, 0, 0);
-    assert(pc->shp && made_ci.arrayLayers == 6 && last_view.viewType == VK_IMAGE_VIEW_TYPE_1D && last_view.subresourceRange.baseArrayLayer == 0 && last_view.subresourceRange.layerCount == 1 && !nred);
+    assert(pc->shp[3] && made_ci.arrayLayers == 6 && last_view.viewType == VK_IMAGE_VIEW_TYPE_1D && last_view.subresourceRange.baseArrayLayer == 0 && last_view.subresourceRange.layerCount == 1 && !nred);
     //     plain views where Vulkan has them, no copy: a 2D binding over a 2D array (a layer) and over a cube (a face), a 2D-array binding over a 2D texture
     int c2 = ncreate; use(pa, NVN_TEXTURE_TARGET_2D_ARRAY); submission(); ii = bindd(1, 0, 0, 0); assert(last_view.image == pa->img && last_view.viewType == VK_IMAGE_VIEW_TYPE_2D && ncreate == c2);
     use(pc, NVN_TEXTURE_TARGET_CUBEMAP); submission(); ii = bindd(1, 0, 0, 0); assert(last_view.image == pc->img && last_view.viewType == VK_IMAGE_VIEW_TYPE_2D && ncreate == c2);
     use(p2, NVN_TEXTURE_TARGET_2D); submission(); ii = bindd(1, 1, 0, 0); assert(last_view.image == p2->img && last_view.viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY && ncreate == c2 && !nred);
     //     a cube binding over a square 2D texture of one layer: six copies of it, one a face, in a cube-compatible image; a cube-array binding reads the same copy through a cube-array view
     vkimg_t *sq2d = image2d(8, 8, 2, 512); use(sq2d, NVN_TEXTURE_TARGET_2D); submission(); ii = bindd(3, 0, 0, 0);
-    assert(sq2d->shp && sq2d->shp_kind == 4 && (made_ci.flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) && made_ci.arrayLayers == 6 && made_ci.mipLevels == 2 && copy_n == 12 && copy_r[5].dstSubresource.baseArrayLayer == 5);
+    assert(sq2d->shp[4] && (made_ci.flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) && made_ci.arrayLayers == 6 && made_ci.mipLevels == 2 && copy_n == 12 && copy_r[5].dstSubresource.baseArrayLayer == 5);
     assert(copy_r[5].srcSubresource.baseArrayLayer == 0 && copy_r[6].srcSubresource.mipLevel == 1 && copy_r[6].extent.width == 4 && last_view.viewType == VK_IMAGE_VIEW_TYPE_CUBE && last_view.subresourceRange.layerCount == 6);
     assert(ii.imageView != dummy_last && !nred);
-    submission(); ii = bindd(3, 1, 0, 0); assert(last_view.image == sq2d->shp->img && last_view.viewType == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY && last_view.subresourceRange.layerCount == 6 && ii.imageView != dummy_last);
+    submission(); ii = bindd(3, 1, 0, 0); assert(last_view.image == sq2d->shp[4]->img && last_view.viewType == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY && last_view.subresourceRange.layerCount == 6 && ii.imageView != dummy_last);
     //     a depth texture's cube copy keeps its depth format (image to image, its depth aspect), so a depth comparison over the cube binding reads its depth
     vkimg_t *dq = depthimg(0x32, VK_FORMAT_D16_UNORM, 64, 64, 1, 8192); use(dq, NVN_TEXTURE_TARGET_2D); cur_tex.d.format = 0x32; submission(); ii = bindd(3, 0, 0, 1);
-    assert(dq->shp && made_ci.format == VK_FORMAT_D16_UNORM && made_ci.arrayLayers == 6 && copy_r[0].srcSubresource.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT && copy_r[0].dstSubresource.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT);
+    assert(dq->shp[4] && made_ci.format == VK_FORMAT_D16_UNORM && made_ci.arrayLayers == 6 && copy_r[0].srcSubresource.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT && copy_r[0].dstSubresource.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT);
     assert(last_view.subresourceRange.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT && last_view.viewType == VK_IMAGE_VIEW_TYPE_CUBE && last_view.format == VK_FORMAT_D16_UNORM && ii.imageView != dummy_last && !nred);
     //     what a cube copy does not take (a non-square 2D texture, a 3D one): the dummy, the reason in the one cube [RED] line; a stencil texture keeps the dummy
     vkimg_t *nsq = image2d(16, 8, 1, 512); use(nsq, NVN_TEXTURE_TARGET_2D); submission(); int nd2 = ndummy; ii = bindd(3, 0, 0, 0);
-    assert(!nsq->shp && ii.imageView == dummy_last && ndummy == nd2 + 1 && logged("[RED] [vk] cube view refused", "no cube copy of it: a cube is made of one square 2D layer only"));
-    use(t3d, NVN_TEXTURE_TARGET_3D); cur_tex.d.depth = 4; submission(); ii = bindd(3, 0, 0, 0); assert(ii.imageView == dummy_last && t3d->shp_kind == 3);
+    assert(!nsq->shp[4] && ii.imageView == dummy_last && ndummy == nd2 + 1 && logged("[RED] [vk] cube view refused", "no cube copy of it: a cube is made of one square 2D layer only"));
+    use(t3d, NVN_TEXTURE_TARGET_3D); cur_tex.d.depth = 4; submission(); ii = bindd(3, 0, 0, 0); assert(ii.imageView == dummy_last && !t3d->shp[4] && t3d->shp[1] == s2 && t3d->shp[3] == s1);
     vkimg_t *sq = depthimg(0x31, VK_FORMAT_S8_UINT, 8, 8, 1, 64); sq->aspect = VK_IMAGE_ASPECT_STENCIL_BIT; use(sq, NVN_TEXTURE_TARGET_2D); cur_tex.d.format = 0x31; submission(); ii = bindd(3, 0, 0, 0);
-    assert(ii.imageView == dummy_last && !sq->shp);
+    assert(ii.imageView == dummy_last && !sq->shp[4]);
     //     the device has no image of its format in that shape: the view of its own type, the misfit [RED] line naming the shape and the reason; refused once
     fmt_refuse = 1; vkimg_t *fr = image2d(16, 8, 1, 512); use(fr, NVN_TEXTURE_TARGET_2D); submission(); nred = 0; ii = bindd(0, 0, 0, 0); fmt_refuse = 0;
-    assert(!fr->shp && fr->shp_no[3] == 2 && ii.imageView == dummy_last && nred == 1 && strstr(last_log(), "view type (no copy of it as a 1D image of its row 0: the device has no image of its format in that shape); a typed dummy instead"));
-    int q2 = nquery; submission(); ii = bindd(0, 0, 0, 0); assert(nquery == q2 && !fr->shp);
+    assert(!fr->shp[3] && fr->shp_no[3] == 2 && ii.imageView == dummy_last && nred == 1 && strstr(last_log(), "view type (no copy of it as a 1D image of its row 0: the device has no image of its format in that shape); a typed dummy instead"));
+    int q2 = nquery; submission(); ii = bindd(0, 0, 0, 0); assert(nquery == q2 && !fr->shp[3]);
     //     a storage binding takes no copy (its writes would go to it); DM_VK_TEX_SHAPE_COPY=0: the misfit as before
     vkimg_t *st3d = image2d(8, 8, 1, 256); st3d->d = 4; st3d->vtype = VK_IMAGE_VIEW_TYPE_3D; st3d->target = NVN_TEXTURE_TARGET_3D; use(st3d, NVN_TEXTURE_TARGET_3D); submission(); ii = bindd(1, 0, 1, 0);
-    assert(!st3d->shp && ii.imageView == dummy_last && dummy_storage);
+    assert(!st3d->shp[1] && ii.imageView == dummy_last && dummy_storage);
     g_tex_shape_copy = 0; use(st3d, NVN_TEXTURE_TARGET_3D); submission(); nred = 0; ii = bindd(1, 0, 0, 0);
-    assert(!st3d->shp && ii.imageView == dummy_last && nred == 1 && strstr(last_log(), "a 2D view of a 3D image") && !strstr(last_log(), "no copy of it")); g_tex_shape_copy = 1;
+    assert(!st3d->shp[1] && ii.imageView == dummy_last && nred == 1 && strstr(last_log(), "a 2D view of a 3D image") && !strstr(last_log(), "no copy of it")); g_tex_shape_copy = 1;
+    //     a texture read in two shapes in turn (a default 1x1 2D one under one shader's sampler1D and another's samplerCube): each copy made once and kept, so neither is made again,
+    //     nothing is freed and no view dropped (g_tex_gen still: the view cache and the descriptor set memos hold) as the shaders take turns, submission after submission
+    nred = 0; vkimg_t *dflt = image2d(1, 1, 1, 256); use(dflt, NVN_TEXTURE_TARGET_2D); submission(); ii = bindd(0, 0, 0, 0); VkImageView w1 = ii.imageView;
+    assert(dflt->shp[3] && w1 != dummy_last && last_view.image == dflt->shp[3]->img);
+    submission(); ii = bindd(3, 0, 0, 0); VkImageView wc = ii.imageView; assert(dflt->shp[4] && dflt->shp[3] && wc != dummy_last && last_view.image == dflt->shp[4]->img);
+    int c3 = ncreate, nv3 = nview, fi3 = nfreed_img; uint64_t tg3 = g_tex_gen, sm3 = g_shp_made; vkimg_t *d1 = dflt->shp[3], *dc = dflt->shp[4];
+    for (int i = 0; i < 8; i++) { submission(); ii = bindd(i & 1 ? 3 : 0, 0, 0, 0); assert(ii.imageView == (i & 1 ? wc : w1)); }
+    assert(ncreate == c3 && nview == nv3 && nfreed_img == fi3 && g_tex_gen == tg3 && g_shp_made == sm3 && dflt->shp[3] == d1 && dflt->shp[4] == dc && !nred);
+    assert(dflt->cp_bytes == d1->vk_bytes + dc->vk_bytes);
+    //     a block-compressed texture under the 1D <-> 2D shapes: its rows are of blocks, which a row copy through the buffer (in texels) cannot take: the dummy and the reason, nothing
+    //     made. Under a 3D binding a block-compressed 1D one likewise; one decoded on the CPU at its upload holds texels, and is taken
+    nred = 0; c = ncreate; int nz0 = ndummy;
+    vkimg_t *b2 = bcimg(16, 16, 1); use(b2, NVN_TEXTURE_TARGET_2D); cur_tex.d.format = 0x4d; submission(); ii = bindd(0, 0, 0, 0);
+    assert(!b2->shp[3] && ii.imageView == dummy_last && ndummy == nz0 + 1 && ncreate == c && nred == 1 && strstr(last_log(), "(no copy of it as a 1D image of its row 0: block-compressed (its rows are of blocks, and a row copy holds texels))"));
+    vkimg_t *b1 = bcimg(16, 1, 1); b1->vtype = VK_IMAGE_VIEW_TYPE_1D; b1->target = NVN_TEXTURE_TARGET_1D; use(b1, NVN_TEXTURE_TARGET_1D); cur_tex.d.format = 0x4d; submission(); ii = bindd(1, 0, 0, 0);
+    assert(!b1->shp[2] && ii.imageView == dummy_last && ncreate == c && nred == 2 && strstr(last_log(), "(no copy of it as 2D rows one texel high: block-compressed"));
+    use(b1, NVN_TEXTURE_TARGET_1D); cur_tex.d.format = 0x4d; submission(); ii = bind3d(0);
+    assert(!b1->as3d && ii.imageView == dummy_last && ncreate == c && nred == 3 && strstr(last_log(), "(no 3D copy of it: a block-compressed 1D texture (its row of blocks is no row of texels to copy))"));
+    use(b2, NVN_TEXTURE_TARGET_2D); cur_tex.d.format = 0x4d; submission(); ii = bindd(3, 0, 0, 0); assert(b2->shp[4] && ii.imageView != dummy_last && copy_r[0].extent.width == 16);   // (a cube of its blocks, image to image: whole levels)
+    vkimg_t *bd1 = image2d(16, 8, 1, 512); bd1->nvn_format = 0x42; use(bd1, NVN_TEXTURE_TARGET_2D); cur_tex.d.format = 0x42; submission(); ii = bindd(0, 0, 0, 0);
+    assert(bd1->shp[3] && ii.imageView != dummy_last && nred == 3 && dz_r[0].imageExtent.width == 16 && dz_bytes == 64 && last_view.format == VK_FORMAT_R8G8B8A8_UNORM);   // (16 texels of 4 bytes: dbpp)
     //     an image that goes takes its shape copy with it
-    VkImage qimg = sq2d->shp->img; fi = nfreed_img; img_drop(sq2d); int gone = 0; for (int i = fi; i < nfreed_img; i++) gone |= freed_img[i] == qimg; assert(gone);
+    VkImage qimg = sq2d->shp[4]->img; fi = nfreed_img; img_drop(sq2d); int gone = 0; for (int i = fi; i < nfreed_img; i++) gone |= freed_img[i] == qimg; assert(gone);
+    //     and every shape's: the 3D texture's 2D and 1D copies both
+    VkImage t3a = s2->img, t3b = s1->img; fi = nfreed_img; img_drop(t3d); int ga = 0, gb = 0; for (int i = fi; i < nfreed_img; i++) { ga |= freed_img[i] == t3a; gb |= freed_img[i] == t3b; } assert(ga && gb);
     img_drop(big); img_drop(cap); img_drop(no); img_drop(mip); img_drop(arr); img_drop(barr); img_drop(ms); img_drop(cube); img_drop(carr); img_drop(st); img_drop(vol); img_drop(late); img_drop(off);
     img_drop(sm); img_drop(d24); img_drop(casc); img_drop(dzr); img_drop(d24b); img_drop(s8); img_drop(dst);
-    img_drop(ca); img_drop(l1); img_drop(la); img_drop(rc); img_drop(bc); img_drop(bd); img_drop(t3d); img_drop(r1); img_drop(ra); img_drop(p2); img_drop(pa); img_drop(pc); img_drop(dq); img_drop(nsq); img_drop(sq); img_drop(fr); img_drop(st3d);
+    img_drop(ca); img_drop(l1); img_drop(la); img_drop(rc); img_drop(bc); img_drop(bd); img_drop(r1); img_drop(ra); img_drop(p2); img_drop(pa); img_drop(pc); img_drop(dq); img_drop(nsq); img_drop(sq); img_drop(fr); img_drop(st3d);
+    img_drop(dflt); img_drop(b2); img_drop(b1); img_drop(bd1);
     assert(!g_views.n); free(g_views.keys); free(g_views.vals);
     puts("3D copies of 1D, 2D and cube textures and arrays, and copies in another shape for 1D, 2D and cube bindings: made, copied, bound, copied again, freed, refused with the reason");
     return 0;

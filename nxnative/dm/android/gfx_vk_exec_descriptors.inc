@@ -592,10 +592,12 @@ static VkBufferView tbuf_desc_for(int st, const dmsv_bind *b, uint64_t h, int *n
         if (g_tb2d_made != made && bv && vk_tb2d_how == TB2D_BC) { static int nb; if (nb++ < 16)   // a block-compressed texture: its row decoded on the CPU (RotK8 Remake's d07ed992f95ff00f: BC7 textures under slot 3)
             VKLOG("shader %016llx binding %d (slot %d) reads texture id %d (nvn format %#x target %d %ux%u, block-compressed) as a texel buffer: it reads its row 0 of level 0 decoded on the CPU (%u texels, then zeros; vk format %d)",
                   key, (int)b->binding, (int)b->reg, tid, t->d.format, t->d.target, t->d.width, t->d.height, vk_tb2d_texels, vk_tb2d_vkfmt); }
-        else if (g_tb2d_made != made && bv && vk_tb2d_how == TB2D_SWZ) { static int ns; if (ns++ < 16) {   // a colour texture with a channel mapping (d07ed992f95ff00f's slot 3: a 4x4 RGBA8 one)
+        else if (g_tb2d_made != made && bv && (vk_tb2d_how == TB2D_SWZ || vk_tb2d_how == TB2D_SWZ_GPU)) { static int ns; if (ns++ < 16) {   // a colour texture with a channel mapping (d07ed992f95ff00f's slot 3: a 4x4 RGBA8 one; in battle a 1024x1024 one whose storage the CPU does not read)
             char sel[5]; for (int c = 0; c < 4; c++) sel[c] = "01RGBA??"[(v && v->set_swizzle ? v->swz[c] : t->set_swz ? (t->swz >> (3 * c)) : 2 + c) & 7]; sel[4] = 0;
-            VKLOG("shader %016llx binding %d (slot %d) reads texture id %d (nvn format %#x target %d %ux%u, its channels selected %s) as a texel buffer: it reads its row 0 of level 0 read on the CPU from its guest storage with the mapping applied (%u texels, then zeros; vk format %d; read again when its storage is)",
-                  key, (int)b->binding, (int)b->reg, tid, t->d.format, t->d.target, t->d.width, t->d.height, sel, vk_tb2d_texels, vk_tb2d_vkfmt); } }
+            VKLOG("shader %016llx binding %d (slot %d) reads texture id %d (nvn format %#x target %d %ux%u, its channels selected %s) as a texel buffer: it reads its row 0 of level 0 %s with the mapping applied (%u texels, then zeros; vk format %d; %s)",
+                  key, (int)b->binding, (int)b->reg, tid, t->d.format, t->d.target, t->d.width, t->d.height, sel,
+                  vk_tb2d_how == TB2D_SWZ ? "read on the CPU from its guest storage" : "copied from its image and mapped on the GPU", vk_tb2d_texels, vk_tb2d_vkfmt,
+                  vk_tb2d_how == TB2D_SWZ ? "read again when its storage is" : "refreshed while the GPU writes it"); } }
         else if (g_tb2d_made != made && bv && vk_tb2d_how == TB2D_DEPTH) { static int nd; if (nd++ < 16)   // a depth texture (d07ed992f95ff00f's slots 0 and 1: the 1280x720 depth buffer)
             VKLOG("shader %016llx binding %d (slot %d) reads texture id %d (nvn format %#x target %d %ux%u, a depth texture) as a texel buffer: it reads its row 0 of level 0 as depth floats (%u texels, then zeros; vk format %d; refreshed while the GPU writes it)",
                   key, (int)b->binding, (int)b->reg, tid, t->d.format, t->d.target, t->d.width, t->d.height, vk_tb2d_texels, vk_tb2d_vkfmt); }
@@ -606,9 +608,9 @@ static VkBufferView tbuf_desc_for(int st, const dmsv_bind *b, uint64_t h, int *n
                   t->d.target == NVN_TEXTURE_TARGET_1D_ARRAY || t->d.target == NVN_TEXTURE_TARGET_2D_ARRAY ? " of layer 0" : "", t->d.width,
                   *num == 1 ? "uint" : *num == 2 ? "int" : "float", (unsigned long long)g_tb2d_made); }
         if (g_tb2d_binds != binds && !(g_tb2d_binds & (g_tb2d_binds - 1)))
-            VKLOG("texel buffer bindings over textures: %llu reads of their row copies, %llu copies made, %llu copies into them recorded (%llu rows mapped on the CPU, %llu of depth; %llu copies evicted for room)",
-                  (unsigned long long)g_tb2d_binds, (unsigned long long)g_tb2d_made, (unsigned long long)g_tb2d_copies, (unsigned long long)g_tb2d_swz_rows, (unsigned long long)g_tb2d_depth_rows,
-                  (unsigned long long)g_tb2d_evicted);
+            VKLOG("texel buffer bindings over textures: %llu reads of their row copies, %llu copies made, %llu copies into them recorded (%llu rows mapped on the CPU, %llu on the GPU, %llu of depth; %llu copies evicted for room)",
+                  (unsigned long long)g_tb2d_binds, (unsigned long long)g_tb2d_made, (unsigned long long)g_tb2d_copies, (unsigned long long)g_tb2d_swz_rows, (unsigned long long)g_tb2d_swz_gpu_rows,
+                  (unsigned long long)g_tb2d_depth_rows, (unsigned long long)g_tb2d_evicted);
     }
     if ((g_tracing && g_x_tracepass >= 0) || (st == 5 && g_x_tracepass == -2)) VKLOG("  texel buffer binding %d (kind %d, cbuf %d +%d): handle %#llx → %s format %#x, %u elements at %#llx%s", b->binding, b->kind, b->reg, b->off,
         (unsigned long long)h, t ? "texture" : "no texture", t ? t->d.format : 0, t ? t->d.width : 0, t ? (unsigned long long)(uintptr_t)t->mem : 0ull, bv ? (buf ? "" : " (its row 0, copied)") : " (the dummy: zeros)");

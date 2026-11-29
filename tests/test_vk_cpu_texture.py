@@ -1,4 +1,5 @@
-"""Exercise the real initial-content decision with synthetic texture storage."""
+"""Exercise the real initial-content decision with synthetic texture storage, and when vk_tex asks it (cpu_content_ask: a texture of the IMAGE first-use path again once a
+present while its image is neither packaged nor GPU-written)."""
 import shutil, subprocess, tempfile, unittest
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
@@ -13,6 +14,7 @@ def source():
     return r'''
 #include <assert.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 enum { NVN_MEMORY_POOL_FLAGS_VIRTUAL=1, NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS=2 };
@@ -23,13 +25,15 @@ enum { NVN_TEXTURE_FLAGS_IMAGE=1, NVN_TEXTURE_FLAGS_COMPRESSIBLE=2, NVN_TEXTURE_
 typedef struct { unsigned flags; } pool_t;
 typedef struct { const pool_t *pool; const uint8_t *mem; int has_layout; int64_t off; struct { unsigned target,samples,flags,width,height,depth,format; } d; struct { uint64_t size; } L; } tex_t;
 typedef struct { int compressed,depth,stencil,dec; } vkfmt_t;
-typedef struct { int gpu_w; uint64_t pool; int64_t off,size; } vkimg_t;
+typedef struct { int gpu_w; uint64_t pool; int64_t off,size; int packaged, nvn_format; uint32_t w, h; uint64_t img_look; } vkimg_t;
+static uint64_t g_tex_frame;
 static struct { uint32_t cap; void *vals[4]; } g_by_key={.cap=4};
 static int g_img_mu, marked;
 #define pthread_mutex_lock(p) ((void)(p))
 #define pthread_mutex_unlock(p) ((void)(p))
 static void mtl_tex_cpu_written(const tex_t *t) { (void)t; marked++; }
-#define VKLOG(...) ((void)0)
+static char lastlog[512]; static int nlogs;   // the lines the decision logs, the last kept
+#define VKLOG(...) (snprintf(lastlog, sizeof lastlog, __VA_ARGS__), nlogs++)
 static const char *fixture_getenv(const char *name) {
     if (!strcmp(name, "DM_NVN_CPU_TEX2D_FIRST_USE")) return TEX2D_ON ? "1" : NULL;
     if (!strcmp(name, "DM_NVN_CPU_NO_ACCESS_IMAGE_FIRST_USE")) return IMAGE_ON ? "1" : NULL;
@@ -38,7 +42,7 @@ static const char *fixture_getenv(const char *name) {
     return NULL;
 }
 #define getenv fixture_getenv
-''' + next(line for line in text.splitlines() if line.startswith('enum { TEX_CONTENT_NONE'))+'\n'+function('mem_any')+'\n'+function('cpu_storage_gpu_written')+'\n'+function('cpu_content_tex')+r'''
+''' + next(line for line in text.splitlines() if line.startswith('enum { TEX_CONTENT_NONE'))+'\n'+function('mem_any')+'\n'+function('cpu_storage_gpu_written')+'\n'+function('cpu_image_first_use')+'\n'+function('cpu_content_ask')+'\n'+function('cpu_content_tex')+r'''
 int main(void) {
  uint8_t pixels[64]={1}; pool_t pool={0}; vkfmt_t rgba={0}, bc={1,0,0}, dec_bc={0,0,0,1};
  tex_t t={.pool=&pool,.mem=pixels,.d={.target=1,.samples=1,.width=4,.height=4,.depth=1},.L={64}};
@@ -84,6 +88,37 @@ int main(void) {
     on first use, and the CPU_NO_ACCESS gate above (about who may write the storage) does not apply to it */
  t.d.flags=NVN_TEXTURE_FLAGS_IMAGE; pool.flags=0; assert(cpu_content_tex(&t,&dec_bc)==1);
  pool.flags=NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS; assert(cpu_content_tex(&t,&dec_bc)==1); pool.flags=0;
+ /* when vk_tex asks (cpu_content_ask): every texture at its first use; a texture of the IMAGE first-use path (DM_NVN_CPU_IMAGE_FIRST_USE: any target; the 3D switch: 3D ones)
+    again once a present while its image is neither packaged nor GPU-written. RotK8 Remake's battle trees read a 1x1 R32F IMAGE default whose storage held 1.0 and its image 0:
+    zeros at its first use, filled by the CPU after it */
+ {
+  uint8_t px[4]={0}; float one=1.0f; tex_t d=t; d.mem=px; d.L.size=4; d.off=0; d.d.flags=NVN_TEXTURE_FLAGS_IMAGE; d.d.target=NVN_TEXTURE_TARGET_2D; d.d.width=d.d.height=1;
+  pool.flags=0; g_by_key.vals[0]=0; g_tex_frame=10; vkimg_t im={0};
+  assert(cpu_content_ask(&im,&d,&rgba,1)==1);   /* its first use */
+  nlogs=0; assert(cpu_content_tex(&d,&rgba)==TEX_CONTENT_NONE);   /* zeros: left, and said so on the path */
+  assert(nlogs==IMAGEALL_ON && (!IMAGEALL_ON || strstr(lastlog,"storage is zeros at this look: left for a later look")));
+  assert(cpu_content_ask(&im,&d,&rgba,0)==0);   /* not again in this present */
+  memcpy(px,&one,4); assert(cpu_content_ask(&im,&d,&rgba,0)==0);   /* filled, still this present */
+  g_tex_frame++; assert(cpu_content_ask(&im,&d,&rgba,0)==IMAGEALL_ON);   /* the next present: asked again on the path, never off it */
+  if (IMAGEALL_ON) { marked=0; assert(cpu_content_tex(&d,&rgba)==TEX_CONTENT_TRACKED && marked==1); im.packaged=1; }   /* tracked from then on (vk_tex makes the image packaged) */
+  assert(cpu_content_ask(&im,&d,&rgba,0)==0); g_tex_frame++; assert(cpu_content_ask(&im,&d,&rgba,0)==0);   /* packaged: not asked */
+  /* an image the GPU wrote is not asked again, its first use aside */
+  vkimg_t gw={.gpu_w=1}; assert(cpu_content_ask(&gw,&d,&rgba,1)==1); assert(cpu_content_ask(&gw,&d,&rgba,0)==0); g_tex_frame++; assert(cpu_content_ask(&gw,&d,&rgba,0)==0);
+  /* off the path (not IMAGE, compressible, a CPU_NO_ACCESS pool, a depth format, a block-compressed one): its first use only */
+  vkimg_t o={0}; tex_t n=d; n.d.flags=0; assert(cpu_content_ask(&o,&n,&rgba,1)==1); g_tex_frame++; assert(cpu_content_ask(&o,&n,&rgba,0)==0);
+  n.d.flags=NVN_TEXTURE_FLAGS_IMAGE|NVN_TEXTURE_FLAGS_COMPRESSIBLE; assert(cpu_content_ask(&o,&n,&rgba,0)==0);
+  pool.flags=NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS; assert(cpu_content_ask(&o,&d,&rgba,0)==0); pool.flags=0;
+  rgba.depth=1; assert(cpu_content_ask(&o,&d,&rgba,0)==0); rgba.depth=0;
+  assert(cpu_content_ask(&o,&d,&bc,0)==0);
+  /* a 3D one is on the path with either switch */
+  tex_t v=d; v.d.target=2; vkimg_t o3={0}; g_tex_frame++; assert(cpu_content_ask(&o3,&v,&rgba,0)==(IMAGE3D_ON||IMAGEALL_ON));
+  /* filled by the CPU, but a GPU-written image overlaps it: left out, and the line names that image */
+  vkimg_t ov={.gpu_w=1,.pool=(uint64_t)(uintptr_t)&pool,.off=0,.size=64,.nvn_format=0x25,.w=16,.h=16}; g_by_key.vals[0]=&ov; vkimg_t im2={0};
+  g_tex_frame++; assert(cpu_content_ask(&im2,&d,&rgba,0)==IMAGEALL_ON);
+  nlogs=0; assert(cpu_content_tex(&d,&rgba)==TEX_CONTENT_NONE);
+  assert(nlogs==IMAGEALL_ON && (!IMAGEALL_ON || strstr(lastlog,"left out: a GPU-written image overlaps it (nvn format 0x25, 16x16, pool offset 0 +0x40)")));
+  g_by_key.vals[0]=0; marked=0;
+ }
  t.d.flags=0; marked=0;
  if (!TEX2D_ON) {   /* without the profile switch an uncompressed 2D texture keeps its old path; compressed ones are still uploaded */
   assert(cpu_content_tex(&t,&rgba)==0 && marked==0); assert(cpu_content_tex(&t,&bc)==1);

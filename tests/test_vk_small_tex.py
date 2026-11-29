@@ -6,7 +6,8 @@ vk_tex_bc_row0 / vk_tex_bc_row_check: row 0 of level 0 of a BC texture decoded o
 for an array, a cube or a 3D texture).
 The texel buffer rows' pure parts: vk_tex_row_kind (which targets have a row 0), vk_tex_row0_raw (row 0 read straight from block-linear storage, equal to row 0 of a whole deswizzle),
 the channel mapping a texel buffer view cannot apply (vk_swz_plain, vk_swz_texels, vk_tex_swz_row0: R, G, B, A, ZERO, ONE into four-component texels of the format's component
-type) and the depth formats' float views (vk_depth_float_fmt: D16 as R16_UNORM, D32F as R32_SFLOAT, D24 as R32_SFLOAT after the GPU conversion)."""
+type) and the depth formats' float views (vk_depth_float_fmt: D16 as R16_UNORM, D32F as R32_SFLOAT, D24 as R32_SFLOAT after the GPU conversion).
+The same mapping on the GPU (shaders/swzrow.comp, its own text compiled as C: GLSL's uint is C's uint32_t): given vk_swz_codes's moves, it writes the bytes vk_swz_texels writes."""
 import ctypes as C
 import random
 import shutil
@@ -41,7 +42,28 @@ def cut():
     start = csrc._find(tex, 'static unsigned layers_of(', 0, 'gfx_vk_tex.c')
     layers = tex[start:tex.index('\n', start) + 1]
     block = csrc.between(tex, '// ---- small textures read on the CPU', '// ---- end of the small-texture helpers ----', 'gfx_vk_tex.c')
-    return PRELUDE + layers + block
+    return PRELUDE + layers + block + shader_c()
+
+
+def shader_c():
+    """shaders/swzrow.comp after its push constants, as C: its buffer w, its push constants p and the invocation ids are globals here, and swzrow_run dispatches it as stage_swz
+    does (64 a group, rows of groups past 65,535), one invocation after another (each writes its own words)"""
+    src = (DM / 'android/shaders/swzrow.comp').read_text(encoding='utf-8')
+    head = 'layout(push_constant) uniform P { uint n, src, dst, nc, cb, sel, one; } p;\n'
+    assert head in src, 'swzrow.comp push constants (gfx_vk_tex.c swz_pc)'
+    return r'''
+typedef uint32_t uint;
+static struct { uint x, y; } gl_GlobalInvocationID, gl_NumWorkGroups;
+static uint *w; static struct { uint n, src, dst, nc, cb, sel, one; } p;
+#define main swzrow_main
+''' + src[src.index(head) + len(head):] + r'''
+#undef main
+void swzrow_run(uint32_t *words, uint32_t n, uint32_t src, uint32_t dst, uint32_t nc, uint32_t cb, uint32_t sel, uint32_t one) {
+    w = words; p.n = n; p.src = src; p.dst = dst; p.nc = nc; p.cb = cb; p.sel = sel; p.one = one;
+    uint32_t groups = (n + 63) / 64, gx = groups < 65535 ? groups : 65535, gy = (groups + gx - 1) / gx; gl_NumWorkGroups.x = gx; gl_NumWorkGroups.y = gy;
+    for (uint32_t y = 0; y < gy; y++) for (uint32_t x = 0; x < gx * 64; x++) { gl_GlobalInvocationID.x = x; gl_GlobalInvocationID.y = y; swzrow_main(); }
+}
+'''
 
 
 class Desc(C.Structure):
@@ -114,6 +136,10 @@ class SmallTextures(unittest.TestCase):
         L.vk_tex_swz_row0.restype = C.c_int
         L.vk_depth_float_fmt.argtypes = [C.c_int, C.POINTER(C.c_int), C.POINTER(C.c_uint), C.POINTER(C.c_int)]
         L.vk_depth_float_fmt.restype = C.c_int
+        L.vk_swz_codes.argtypes = [C.c_int, C.POINTER(C.c_int), C.POINTER(C.c_uint), C.POINTER(C.c_uint), C.POINTER(C.c_uint32), C.POINTER(C.c_uint32)]
+        L.vk_swz_codes.restype = C.c_int
+        L.swzrow_run.argtypes = [C.POINTER(C.c_uint32)] + [C.c_uint32] * 7
+        L.swzrow_run.restype = None
         cls.L = L
 
     @classmethod
@@ -475,6 +501,52 @@ class SmallTextures(unittest.TestCase):
         self.assertIn('multisampled', self.swz_row(self.desc(T_BUFFER, N_RGBA8, 4, 1), mem, lay.size, RGBA8, 4, sw)[1])
         self.assertIn('does not fit', self.swz_row(d, mem, lay.size, RGBA8, 4, sw, cap=3)[1])
         self.assertIn('no storage', self.swz_row(d, None, lay.size, RGBA8, 4, sw)[1])
+
+    def codes(self, vk, sw):
+        nc, cb, one, codes = C.c_uint(), C.c_uint(), C.c_uint32(), C.c_uint32()
+        if not self.L.vk_swz_codes(vk, (C.c_int * 4)(*sw), C.byref(nc), C.byref(cb), C.byref(one), C.byref(codes)): return None
+        return nc.value, cb.value, one.value, codes.value
+
+    def test_mapping_codes(self):
+        # 4 bits a component of the mapped texel: 0 to 3 the texel's component at that place in memory, 4 zero, 5 one; BGRA8's R, G, B where it keeps them
+        def k(*c): return c[0] | c[1] << 4 | c[2] << 8 | c[3] << 12
+        self.assertEqual(self.codes(RGBA8, (SB, SG, SR, ONE)), (4, 1, 0xff, k(2, 1, 0, 5)))
+        self.assertEqual(self.codes(RGBA8, (IDN, IDN, IDN, IDN)), (4, 1, 0xff, k(0, 1, 2, 3)))
+        self.assertEqual(self.codes(BGRA8, (SR, SG, SB, SA)), (4, 1, 0xff, k(2, 1, 0, 3)))
+        self.assertEqual(self.codes(R8, (SR, SG, SB, SA)), (1, 1, 0xff, k(0, 4, 4, 5)))   # (G, B missing: zero; A missing: one)
+        self.assertEqual(self.codes(RG16F, (IDN, IDN, IDN, IDN)), (2, 2, 0x3c00, k(0, 1, 4, 5)))
+        self.assertEqual(self.codes(R32UI, (ZERO, ONE, SR, SR)), (1, 4, 1, k(4, 5, 0, 0)))
+        for vk in (RGBA8_SRGB, A2B10G10R10, R5G6B5, BC1, D16, D32F):
+            self.assertIsNone(self.codes(vk, (SR, SG, SB, SA)), vk)
+
+    def test_gpu_mapping_shader_writes_what_the_cpu_writes(self):
+        # every format the CPU maps (vk_swz_fmt), mappings of IDENTITY, ZERO, ONE, R, G, B, A: the row as an image copy leaves it (n texels of nc x cb bytes from word 0), mapped by
+        # swzrow.comp after it (from the next 16 bytes), equals vk_swz_texels's row, and nothing else in the buffer moves
+        rng = random.Random(1729); mapped = []
+        vkf, bpt = C.c_int(), C.c_uint()
+        for vk in range(1, 185):
+            if self.L.vk_swz_fmt(vk, C.byref(vkf), C.byref(bpt)): mapped.append(vk)
+        self.assertEqual(len(mapped), 37)   # (of 1, 2 and 4 components: 8-bit UNORM, SNORM, UINT and SINT, 16-bit those and float, 32-bit UINT, SINT and float; and BGRA8)
+        sels = (IDN, ZERO, ONE, SR, SG, SB, SA)
+        for vk in mapped:
+            maps = [(SB, SG, SR, ONE), (SR, SR, SR, SR), (SA, SB, SG, SR), (ZERO, ONE, IDN, IDN)] + [tuple(rng.choice(sels) for _ in range(4)) for _ in range(40)]
+            nc, cb, one, codes = self.codes(vk, (SR, SG, SB, SA))
+            for n in (1, 70):
+                src = bytes(rng.randrange(256) for _ in range(n * nc * cb))
+                for sw in maps:
+                    with self.subTest(vk=vk, sw=sw, n=n):
+                        nc, cb, one, codes = self.codes(vk, sw)
+                        inb = (n * nc * cb + 15) // 16 * 16; out = n * 4 * cb
+                        words = (C.c_uint32 * ((inb + out) // 4 + 8))(*([0xdeadbeef] * ((inb + out) // 4 + 8)))
+                        C.memmove(words, src, len(src))
+                        before = bytes(words)
+                        self.L.swzrow_run(words, n, 0, inb // 4, nc, cb, codes, one)
+                        after = bytes(words)
+                        want = (C.c_uint8 * out)(); inp = (C.c_uint8 * len(src)).from_buffer_copy(src)
+                        self.assertEqual(self.L.vk_swz_texels(vk, (C.c_int * 4)(*sw), inp, n, want), 1)
+                        self.assertEqual(after[inb:inb + out], bytes(want))
+                        self.assertEqual(after[:inb], before[:inb])                 # (the row it read)
+                        self.assertEqual(after[inb + out:], before[inb + out:])     # (past the mapped texels)
 
     def test_depth_formats_read_as_floats(self):
         view, b, conv = C.c_int(), C.c_uint(), C.c_int()
