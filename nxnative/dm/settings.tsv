@@ -59,7 +59,7 @@ DM_GUEST_POKE	str		profile	start	fork_guest_poke.c	this fork's: `<main's build I
 DM_GUEST_SPAWN_TEST	int		debug	?	hle_guestthread.c	
 DM_HLECOUNT	str		debug	start	hle_count.c	count every HLE call and write a TSV (category, name, count) at exit; the `ctl.txt` line `hlecount <file>` writes the counts so far, so two dumps around one action show the calls it made
 DM_HOME	str		app	start	front_android.c savecloud_android.c datasync_android.c	the internal files folder (the Android front end sets it): the log, saves/ and sync.txt stay there while the game data (DM_ROOT) is on an SD card
-DM_IMMERSIVE	bool	1	debug	start	front_android.c	0 = the system bars stay as before (AWINDOW_FLAG_FULLSCREEN hides the status bar only); default hides both, immersive-sticky (an edge swipe shows them until they slide away)
+DM_IMMERSIVE	bool	1	debug	start	front_android.c loading_cover_android.c	0 = the system bars stay as before (AWINDOW_FLAG_FULLSCREEN hides the status bar only); default hides both, immersive-sticky (an edge swipe shows them until they slide away)
 DM_IMPORTS	str		debug	?	main.c	
 DM_INTERNAL	str		app	start	front_android.c gfx_vk_core.c	the app's own storage, where code may be loaded from (gfx_vk_core.c drv_slot: a test driver)
 DM_KBD	str		debug	?	hle_swkbd.c	
@@ -71,6 +71,7 @@ DM_LANG_SUPPORTED	str		porter	start	front_android.c	space-separated language cod
 DM_LAN_TRACE	str		debug	start	hle_ldn.c hle_socket.c	with `DM_LAN=1`: every `nn::socket` call (addresses, flags, result, errno) and every `nn::ldn` / `nn::nifm` query with its result, as `[lan]` lines
 DM_LINK_VTICK	str		debug,ios	?	nvn_mtl.m	
 DM_LOADHASH	str		debug	?	loader.c	
+DM_LOADING_COVER	bool	1	debug	start	loading_cover_android.c	0 = no loading cover between the launcher's Start and the game's first frame: the launcher's last frame stays, frozen, as before (an A/B); its log line still gives the time from Start to the game's first frame ("Start → game N ms"). Default: the cover (a scrim, the icon, the name, a spinner) once that gap passed 150 ms, hidden at the first frame or after 120 s
 DM_LOG_FPS	bool	0	debug	start	gfx_vk_present.c	1 = every 600 presents a line on the replay's descriptor caches: memo hits kept and missed by cause, stage sets found by their bindings (rmemo), constant buffer paths and misses, texture views
 DM_LONGFRAME	str		debug	?	hle_nvn.c	
 DM_MEMSTAT	str		debug,ios	?	memstat.m	

@@ -1,10 +1,16 @@
 // This fork's drawing in gfx_vk_present.c (upstream's file), included there once, before ov_menu_panel: the pause menu's Exit game beside Resume (menu_exit.h,
-// front_android.c's hold) and the cloud sync's corner marks (savecloud_android.c dm_cloud_mark). Upstream's code calls fork_* in one line where these ran before
+// front_android.c's hold), the cloud sync's corner marks (savecloud_android.c dm_cloud_mark) and the game's first frame for the loading cover (fork_presented).
+// Upstream's code calls fork_* in one line where these ran before
 #include "menu_exit.h"
 #include "savecloud.h"
 __attribute__((weak)) int dm_menu_exit(float *f, int *chosen) { *f = 0; *chosen = 0; return OV_EXIT_IDLE; }   // front_android.c: Exit game's hold
 __attribute__((weak)) unsigned dm_menu_exit_ver(void) { return 0; }
 __attribute__((weak)) int dm_cloud_mark(int64_t *age_ms) { (void)age_ms; return 0; }   // savecloud_android.c: the corner note (savecloud.h)
+__attribute__((weak)) void dm_cover_frame(void) {}   // loading_cover_android.c: the game's first frame is on the display
+// present_window, after vkQueuePresentKHR (the present thread, under g_present_mu): the first present the display took hides the loading cover. Not g_presents' first:
+// a frame with no image or never drawn into is counted but not shown (mtl_present), and the window keeps the launcher's frame until a real present. Once: a flag here
+// and one atomic and one write in dm_cover_frame, nothing per frame
+static void fork_presented(VkResult r) { static int done; if (r >= 0 && !done) { done = 1; dm_cover_frame(); } }
 static uint32_t ov_tex_rows(void);   // (gfx_vk_present.c, below)
 static void ov_rect(VkCommandBuffer cb, float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1, float alpha);
 

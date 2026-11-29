@@ -1,7 +1,8 @@
 // This fork's connections in front_android.c (upstream's file), declared before its code: the headers of the fork's parts and the hooks front_android.c calls.
 // Their bodies are in fork_hooks_android.inc, which front_android.c includes once, before ANativeActivity_onCreate (where all of upstream's statics they use exist).
 // The fork's parts: the start screen and launcher (datasync_android.c, startscreen.c), the game data's download and its place (datasync_android.c, storage_android.c),
-// the save's cloud sync (savecloud_android.c), the pause menu's Exit game (menu_exit.h) and the game's settings the launcher sets (limit=, rate=, res=, aspect=).
+// the save's cloud sync (savecloud_android.c), the pause menu's Exit game (menu_exit.h), the game's settings the launcher sets (limit=, rate=, res=, aspect=) and the
+// loading cover from Start to the game's first frame (loading_cover_android.c).
 // Every hook is fork_*; upstream's code calls each in one line, in the place the fork's code ran before (the same order, thread and locks)
 #pragma once
 #include <dirent.h>
@@ -19,6 +20,7 @@ int dm_launcher_gate(void (*go)(void));   // 1 when the launcher holds the game 
 int dm_sync_detach(ANativeActivity *act); int dm_sync_reattach(ANativeActivity *act); void dm_sync_visible(int on);
 int dm_storage_ask(ANativeActivity *act, void (*done)(const char *root));   // the card that holds the data is not in: insert it, or internal storage
 void dm_overlay_redraw(void);   // gfx_vk_present.c (front_android.c's weak default)
+void dm_cover_begin(ANativeActivity *act);   // loading_cover_android.c: the loading cover's time from the Start (game_run, the main thread); its first frame: dm_cover_frame
 
 // ---- the activity's callbacks (front_android.c) ----
 static void fork_window_created(ANativeWindow *w);   // on_window_created, after the window is kept

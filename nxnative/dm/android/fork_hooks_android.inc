@@ -208,6 +208,7 @@ static void launch_go(void) {   // the main thread, the launcher's Start once th
     if (g_queue) { while (!g_ilooper) usleep(1000); AInputQueue_attachLooper(g_queue, g_ilooper, 1, on_input, NULL); }
 }
 static void fork_game_run(void) {
+    dm_cover_begin(g_act);     // the loading cover over the start screen's last frame, from the Start (its time from here) until the game's first frame
     dm_start_screen_close();   // the window is the game's from here: the start screen's thread, EGL and everything it loaded are gone before the host starts
     dm_cloud_game_start();     // (the save's uploads, when this run syncs: from the game's start, not the check's, so the launcher's choices come first)
 }
