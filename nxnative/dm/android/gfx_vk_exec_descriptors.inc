@@ -196,11 +196,24 @@ static int tex_desc_for(int st, const dmsv_bind *b, uint64_t h, VkDescriptorImag
         if (tf && !tf->compressed && !tf->dec && !tf->depth && !tf->stencil) vf = vk_int_fmt(tf->bpb, sc == 2);
         // a sampled binding that declares a 3D image: a 2D texture there (a 2D array: its view's first layer) is read through its 3D copy of depth 1 (gfx_vk_tex.c "3D reads of 2D textures"; DM_VK_TEX3D_COPY)
         int as3d = !storage && b->dim == 2 && g_tex3d_copy; uint64_t made = g_as3d_made, binds = g_as3d_binds;
-        vkimg_t *im = NULL; ii->imageView = vf ? vk_tex_view_as(t, v, b->dim, b->flags & 1, 0, &im, vf) : as3d ? vk_tex_view_3d(t, v, &im) : vk_tex_view(t, v, b->dim, b->flags & 1, 0, &im); if (storage && im) im->gpu_w = 1;
-        const char *no3d = as3d ? vk_view_no3d : NULL;
+        // a sampled 1D, 2D or cube binding (or array, not multisampled): a texture of another kind is read through its copy in that shape where Vulkan has no such view of it
+        // (gfx_vk_tex.c "reads in another shape"; DM_VK_TEX_SHAPE_COPY)
+        int shaped = !storage && !as3d && (b->dim == 0 || b->dim == 1 || b->dim == 3) && !(b->flags & 2) && g_tex_shape_copy; uint64_t smade = g_shp_made;
+        vkimg_t *im = NULL; ii->imageView = vf ? vk_tex_view_as(t, v, b->dim, b->flags & 1, 0, &im, vf) : as3d ? vk_tex_view_3d(t, v, &im) : shaped ? vk_tex_view_shaped(t, v, b->dim, b->flags & 1, &im) :
+                                            vk_tex_view(t, v, b->dim, b->flags & 1, 0, &im); if (storage && im) im->gpu_w = 1;
+        const char *no3d = as3d ? vk_view_no3d : NULL, *noshp = shaped ? vk_view_noshp : NULL, *shp = shaped ? vk_view_shp : NULL;
+        if (g_shp_made != smade && im && shp) { static int ns; if (ns++ < 16) {
+            static const char *const decl[4][2] = {{"1D", "1D array"}, {"2D", "2D array"}, {"3D", "3D"}, {"cube", "cube array"}};
+            VKLOG("shader %016llx binding %d (slot %d) declares a %s image over texture id %d (nvn format %#x target %d %ux%ux%u, %u levels): it reads its copy as %s (%ux%u, %u layers, %u levels; %llu bytes; %llu copies made)",
+                  S.sh[st] ? (unsigned long long)S.sh[st]->key : 0ull, (int)b->binding, (int)b->reg, decl[b->dim & 3][b->flags & 1], tid, t->d.format, t->d.target, t->d.width, t->d.height, t->d.depth,
+                  t->d.levels ? t->d.levels : 1, shp, im->w, im->h, im->layers, im->levels, (unsigned long long)im->vk_bytes, (unsigned long long)g_shp_made); } }
         // with its sampler: the copy has one slice, so where the sampler's third wrap clamps to the border (NVN wrap 4, 5) a read off the slice's centre takes in the border colour, which a 2D read never does
-        if (g_as3d_made != made && im) { static int n; if (n++ < 16) { uint64_t sq; char sd[256]; void vk_samp_describe_at(int sid, uint64_t seq, char *out, size_t n); vk_samp_describe_at(samp_id(st, b, h, &sq), 0, sd, sizeof sd);
-            VKLOG("shader %016llx binding %d (slot %d) declares a 3D image over texture id %d (nvn format %#x target %d %ux%ux%u, %u levels): it reads a 3D copy of depth 1 of its layer %u (%llu bytes; %llu copies made); %s",
+        const vkfmt_t *tdf = g_as3d_made != made && im ? vk_fmt(t->d.format) : NULL; int dep3d = tdf && tdf->depth;   // (a depth texture's copy: its depth in a colour format, gfx_vk_tex.c as3d_new)
+        if (g_as3d_made != made && im) { static int n, nd; if (dep3d ? nd++ < 16 : n++ < 16) { uint64_t sq; char sd[256]; void vk_samp_describe_at(int sid, uint64_t seq, char *out, size_t n); vk_samp_describe_at(samp_id(st, b, h, &sq), 0, sd, sizeof sd);
+            if (dep3d) VKLOG("shader %016llx binding %d (slot %d) declares a 3D image over texture id %d (nvn format %#x target %d %ux%ux%u, %u levels, a depth texture): it reads a 3D copy of depth 1 of its layer %u in a colour format of its depth (vk format %d: (d, 0, 0, 1), as a depth texture sampled without a comparison reads; refreshed while the GPU writes it) (%llu bytes; %llu copies made); %s",
+                  S.sh[st] ? (unsigned long long)S.sh[st]->key : 0ull, (int)b->binding, (int)b->reg, tid, t->d.format, t->d.target, t->d.width, t->d.height, t->d.depth, im->levels, im->as3d_layer, (int)im->fmt,
+                  (unsigned long long)im->vk_bytes, (unsigned long long)g_as3d_made, sd);
+            else VKLOG("shader %016llx binding %d (slot %d) declares a 3D image over texture id %d (nvn format %#x target %d %ux%ux%u, %u levels): it reads a 3D copy of depth 1 of its layer %u (%llu bytes; %llu copies made); %s",
                   S.sh[st] ? (unsigned long long)S.sh[st]->key : 0ull, (int)b->binding, (int)b->reg, tid, t->d.format, t->d.target, t->d.width, t->d.height, t->d.depth, im->levels, im->as3d_layer,
                   (unsigned long long)im->vk_bytes, (unsigned long long)g_as3d_made, sd); } }
         if (g_as3d_binds != binds && !(g_as3d_binds & (g_as3d_binds - 1)))
@@ -243,10 +256,11 @@ static int tex_desc_for(int st, const dmsv_bind *b, uint64_t h, VkDescriptorImag
             }
             else {   // a dummy of the declared type: float (a storage image: its declared class), depth where a comparison reads it
                 g_desc_misfit++; static int nm;
-                if (nm++ < 32) VKLOG("[RED] shader %016llx binding %d: texture id %d (nvn format %#x target %d %ux%ux%u, %u samples) gives a view (type %d, aspect %#x%s) that does not fit the declared image (dimension %d, arrayed %d, multisample %d%s): %s%s%s%s; a typed dummy instead (%llu so far)",
+                if (nm++ < 32) VKLOG("[RED] shader %016llx binding %d: texture id %d (nvn format %#x target %d %ux%ux%u, %u samples) gives a view (type %d, aspect %#x%s) that does not fit the declared image (dimension %d, arrayed %d, multisample %d%s): %s%s%s%s%s%s%s%s%s; a typed dummy instead (%llu so far)",
                                      S.sh[st] ? (unsigned long long)S.sh[st]->key : 0ull, (int)b->binding, tid, t->d.format, t->d.target, t->d.width, t->d.height, t->d.depth, vk_view_samples, (int)vk_view_type, (unsigned)vk_view_aspect,
                                      vk_view_of3d ? ", of a 3D image" : "", (int)b->dim, b->flags & 1, (b->flags & 2) != 0, dref ? ", depth compared" : "", why,
-                                     no3d ? " (no 3D copy of it: " : "", no3d ? no3d : "", no3d ? ")" : "", (unsigned long long)g_desc_misfit);
+                                     no3d ? " (no 3D copy of it: " : "", no3d ? no3d : "", no3d ? ")" : "",
+                                     noshp ? " (no copy of it as " : "", noshp && shp ? shp : "", noshp ? ": " : "", noshp ? noshp : "", noshp ? ")" : "", (unsigned long long)g_desc_misfit);
                 ii->imageView = vk_dummy_view(b->dim == 0xff ? 1 : b->dim, b->flags & 1, (b->flags & 2) != 0, storage, dref ? VK_DUMMY_DEPTH : sc);
             } }
         if (ii->imageView) { g_tvc[ck].epoch = g_set_epoch; g_tvc[ck].gen = g_tex_gen; g_tvc[ck].tid = tid; g_tvc[ck].dim = b->dim; g_tvc[ck].arr = b->flags & 1; g_tvc[ck].v = ii->imageView; g_tvc[ck].im = im; g_tvc[ck].num = num; g_tvc[ck].sc = sc; g_tvc[ck].fl = fl; g_tvc[ck].real = real; }
@@ -560,8 +574,8 @@ static memo_slots_t *memo_slots(const set_memo_t *m, int make) {
     return NULL;
 }
 // A texel buffer binding's view (stage_set) and *num its texel class for the shader variants (gfx_vk_shader.c spv_int_images; 0 float, 1 uint, 2 sint): a buffer
-// texture's own view over its pool (vk_tbuf_view_f), a 1D or 2D texture's row 0 of level 0 through its copy in a buffer of its own (gfx_vk_tex.c "texel buffer reads of 1D
-// and 2D textures"; DM_VK_TBUF_2D_COPY), or VK_NULL_HANDLE, for which the caller binds the dummy (zeros)
+// texture's own view over its pool (vk_tbuf_view_f), another texture's row 0 of level 0 through its copy in a buffer of its own (gfx_vk_tex.c "texel buffer reads of
+// textures"; DM_VK_TBUF_2D_COPY), or VK_NULL_HANDLE, for which the caller binds the dummy (zeros)
 static VkBufferView tbuf_desc_for(int st, const dmsv_bind *b, uint64_t h, int *num) {
     const view_t *v = NULL; const tex_t *t = NULL; int tid = (int)(h & 0xfffff); *num = 0;
     if (tid && !vk_tex_by_id(tid, &v, &t)) t = NULL;
@@ -569,20 +583,32 @@ static VkBufferView tbuf_desc_for(int st, const dmsv_bind *b, uint64_t h, int *n
     int tbf = buf && vk_tbuf_float(t) && !img_fmt_cls(b->fmt);   // (a binding that declares an integer format keeps the integer view)
     VkBufferView bv = buf ? vk_tbuf_view_f(t, b->kind == RK_IMG_TBUF, tbf) : VK_NULL_HANDLE;
     if (bv) *num = tbf ? 0 : view_num(t, NULL);
-    // another texture under a sampled texel buffer binding (a storage one's writes would go to the copy): a 1D or 2D one's row 0, as the Switch most likely reads it
+    // another texture under a sampled texel buffer binding (a storage one's writes would go to the copy): its row 0, as the Switch most likely reads it
     const char *why = NULL;
     if (t && !buf && b->kind != RK_IMG_TBUF && g_tbuf2d_copy) {
         uint64_t made = g_tb2d_made, binds = g_tb2d_binds;
         bv = vk_tbuf_view_2d(t, v, !img_fmt_cls(b->fmt), num, &why);
-        if (g_tb2d_made != made && bv && vk_tb2d_bc_vkfmt) { static int nb; if (nb++ < 16)   // a block-compressed texture: its row decoded on the CPU (RotK8 Remake's d07ed992f95ff00f: BC7 textures under slot 3)
+        unsigned long long key = S.sh[st] ? (unsigned long long)S.sh[st]->key : 0ull;
+        if (g_tb2d_made != made && bv && vk_tb2d_how == TB2D_BC) { static int nb; if (nb++ < 16)   // a block-compressed texture: its row decoded on the CPU (RotK8 Remake's d07ed992f95ff00f: BC7 textures under slot 3)
             VKLOG("shader %016llx binding %d (slot %d) reads texture id %d (nvn format %#x target %d %ux%u, block-compressed) as a texel buffer: it reads its row 0 of level 0 decoded on the CPU (%u texels, then zeros; vk format %d)",
-                  S.sh[st] ? (unsigned long long)S.sh[st]->key : 0ull, (int)b->binding, (int)b->reg, tid, t->d.format, t->d.target, t->d.width, t->d.height, vk_tb2d_bc_texels, vk_tb2d_bc_vkfmt); }
+                  key, (int)b->binding, (int)b->reg, tid, t->d.format, t->d.target, t->d.width, t->d.height, vk_tb2d_texels, vk_tb2d_vkfmt); }
+        else if (g_tb2d_made != made && bv && vk_tb2d_how == TB2D_SWZ) { static int ns; if (ns++ < 16) {   // a colour texture with a channel mapping (d07ed992f95ff00f's slot 3: a 4x4 RGBA8 one)
+            char sel[5]; for (int c = 0; c < 4; c++) sel[c] = "01RGBA??"[(v && v->set_swizzle ? v->swz[c] : t->set_swz ? (t->swz >> (3 * c)) : 2 + c) & 7]; sel[4] = 0;
+            VKLOG("shader %016llx binding %d (slot %d) reads texture id %d (nvn format %#x target %d %ux%u, its channels selected %s) as a texel buffer: it reads its row 0 of level 0 read on the CPU from its guest storage with the mapping applied (%u texels, then zeros; vk format %d; read again when its storage is)",
+                  key, (int)b->binding, (int)b->reg, tid, t->d.format, t->d.target, t->d.width, t->d.height, sel, vk_tb2d_texels, vk_tb2d_vkfmt); } }
+        else if (g_tb2d_made != made && bv && vk_tb2d_how == TB2D_DEPTH) { static int nd; if (nd++ < 16)   // a depth texture (d07ed992f95ff00f's slots 0 and 1: the 1280x720 depth buffer)
+            VKLOG("shader %016llx binding %d (slot %d) reads texture id %d (nvn format %#x target %d %ux%u, a depth texture) as a texel buffer: it reads its row 0 of level 0 as depth floats (%u texels, then zeros; vk format %d; refreshed while the GPU writes it)",
+                  key, (int)b->binding, (int)b->reg, tid, t->d.format, t->d.target, t->d.width, t->d.height, vk_tb2d_texels, vk_tb2d_vkfmt); }
         else if (g_tb2d_made != made && bv) { static int n; if (n++ < 16)
-            VKLOG("shader %016llx binding %d (slot %d) reads texture id %d (nvn format %#x target %d %ux%u) as a texel buffer: it reads a copy of its row 0 of level 0 (%u texels, then zeros; a %s view; %llu copies made)",
-                  S.sh[st] ? (unsigned long long)S.sh[st]->key : 0ull, (int)b->binding, (int)b->reg, tid, t->d.format, t->d.target, t->d.width, t->d.height, t->d.width,
+            VKLOG("shader %016llx binding %d (slot %d) reads texture id %d (nvn format %#x target %d %ux%u) as a texel buffer: it reads a copy of its row 0 of level 0%s (%u texels, then zeros; a %s view; %llu copies made)",
+                  key, (int)b->binding, (int)b->reg, tid, t->d.format, t->d.target, t->d.width, t->d.height,
+                  t->d.target == NVN_TEXTURE_TARGET_3D ? " of slice 0" : t->d.target == NVN_TEXTURE_TARGET_CUBEMAP || t->d.target == NVN_TEXTURE_TARGET_CUBEMAP_ARRAY ? " of face 0" :
+                  t->d.target == NVN_TEXTURE_TARGET_1D_ARRAY || t->d.target == NVN_TEXTURE_TARGET_2D_ARRAY ? " of layer 0" : "", t->d.width,
                   *num == 1 ? "uint" : *num == 2 ? "int" : "float", (unsigned long long)g_tb2d_made); }
         if (g_tb2d_binds != binds && !(g_tb2d_binds & (g_tb2d_binds - 1)))
-            VKLOG("texel buffer bindings over 1D and 2D textures: %llu reads of their row copies, %llu copies made, %llu copies into them recorded", (unsigned long long)g_tb2d_binds, (unsigned long long)g_tb2d_made, (unsigned long long)g_tb2d_copies);
+            VKLOG("texel buffer bindings over textures: %llu reads of their row copies, %llu copies made, %llu copies into them recorded (%llu rows mapped on the CPU, %llu of depth; %llu copies evicted for room)",
+                  (unsigned long long)g_tb2d_binds, (unsigned long long)g_tb2d_made, (unsigned long long)g_tb2d_copies, (unsigned long long)g_tb2d_swz_rows, (unsigned long long)g_tb2d_depth_rows,
+                  (unsigned long long)g_tb2d_evicted);
     }
     if ((g_tracing && g_x_tracepass >= 0) || (st == 5 && g_x_tracepass == -2)) VKLOG("  texel buffer binding %d (kind %d, cbuf %d +%d): handle %#llx → %s format %#x, %u elements at %#llx%s", b->binding, b->kind, b->reg, b->off,
         (unsigned long long)h, t ? "texture" : "no texture", t ? t->d.format : 0, t ? t->d.width : 0, t ? (unsigned long long)(uintptr_t)t->mem : 0ull, bv ? (buf ? "" : " (its row 0, copied)") : " (the dummy: zeros)");

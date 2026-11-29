@@ -2,7 +2,11 @@
 
 vk_tex_value_bits: a colour texture whose texels all share one first component (the default textures a game binds to shadow-map slots that a depth comparison reads;
 the Switch's sampler compares against the first component) gives that component in [0, 1]; the other channels and the padding of the block-linear storage do not matter.
-vk_tex_bc_row0 / vk_tex_bc_row_check: row 0 of level 0 of a BC texture decoded on the CPU for a texel buffer binding, equal to row 0 of a whole-texture decode."""
+vk_tex_bc_row0 / vk_tex_bc_row_check: row 0 of level 0 of a BC texture decoded on the CPU for a texel buffer binding, equal to row 0 of a whole-texture decode (of layer 0 / slice 0
+for an array, a cube or a 3D texture).
+The texel buffer rows' pure parts: vk_tex_row_kind (which targets have a row 0), vk_tex_row0_raw (row 0 read straight from block-linear storage, equal to row 0 of a whole deswizzle),
+the channel mapping a texel buffer view cannot apply (vk_swz_plain, vk_swz_texels, vk_tex_swz_row0: R, G, B, A, ZERO, ONE into four-component texels of the format's component
+type) and the depth formats' float views (vk_depth_float_fmt: D16 as R16_UNORM, D32F as R32_SFLOAT, D24 as R32_SFLOAT after the GPU conversion)."""
 import ctypes as C
 import random
 import shutil
@@ -20,6 +24,8 @@ ROOT = Path(__file__).resolve().parents[1]
 DM = ROOT / 'nxnative/dm'
 
 PRELUDE = r'''
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan_core.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -27,10 +33,6 @@ PRELUDE = r'''
 #include "nvn.h"
 #include "nvn_deswizzle.h"
 #include "nvn_bc.h"
-typedef int VkFormat;
-enum { VK_FORMAT_UNDEFINED = 0, VK_FORMAT_R8_UNORM = 9, VK_FORMAT_R8_SNORM = 10, VK_FORMAT_R8G8_UNORM = 16, VK_FORMAT_R8G8_SNORM = 17, VK_FORMAT_R8G8B8A8_UNORM = 37,
-       VK_FORMAT_R8G8B8A8_SRGB = 43, VK_FORMAT_R16_UNORM = 70, VK_FORMAT_R16_SFLOAT = 76, VK_FORMAT_R16G16_SFLOAT = 83, VK_FORMAT_R16G16B16A16_SFLOAT = 97,
-       VK_FORMAT_R32_SFLOAT = 100, VK_FORMAT_R32G32_SFLOAT = 103, VK_FORMAT_R32G32B32A32_SFLOAT = 109, VK_FORMAT_R16_SNORM = 71, VK_FORMAT_BC1_RGB_UNORM_BLOCK = 131 };
 '''
 
 
@@ -53,10 +55,15 @@ class Layout(C.Structure):
 
 # nvn.h: texture flags, targets
 LINEAR, SPARSE = 0x10, 0x20
-T_1D, T_2D, T_3D, T_2D_ARRAY, T_CUBE, T_CUBE_ARRAY = 0, 1, 2, 4, 8, 9
+T_1D, T_2D, T_3D, T_1D_ARRAY, T_2D_ARRAY, T_2D_MS, T_2D_MS_ARRAY, T_RECT, T_CUBE, T_CUBE_ARRAY, T_BUFFER = 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
 # the Vulkan formats the helper takes (values of vulkan_core.h)
 R8, RG8, RGBA8, R16U, R16F, RG16F, RGBA16F, R32F, RG32F, RGBA32F = 9, 16, 37, 70, 76, 83, 97, 100, 103, 109
 RGBA8_SRGB, BC1 = 43, 131
+R8_SNORM, R8_UINT, RGBA8_SNORM, RGBA8_UINT, RGBA8_SINT, BGRA8 = 10, 13, 38, 41, 42, 44
+RGBA16_UNORM, RGBA16_SNORM, R32UI, RGBA32UI, A2B10G10R10, R5G6B5 = 91, 92, 98, 107, 64, 4
+D16, X8_D24, D32F, S8, D24S8, D32FS8 = 124, 125, 126, 127, 129, 130
+# VK_COMPONENT_SWIZZLE_*
+IDN, ZERO, ONE, SR, SG, SB, SA = 0, 1, 2, 3, 4, 5, 6
 # nvn formats
 N_R8, N_RGBA8, N_R16F, N_R32F = 0x01, 0x25, 0x05, 0x0A
 N_BC1_RGBA, N_BC1_SRGB, N_BC7, N_BC7_SRGB, N_BC4, N_BC5, N_BC6H_U = 0x42, 0x45, 0x4d, 0x4e, 0x49, 0x4b, 0x50
@@ -71,7 +78,8 @@ class SmallTextures(unittest.TestCase):
         src.write_text(cut())
         lib = Path(cls.tmp.name) / 'small.so'
         tex = DM / 'gfx/tex'
-        subprocess.run(['cc', '-shared', '-fPIC', '-O1', '-Wall', '-Werror', '-Wno-unused-function', '-I', str(tex), '-I', str(DM / 'gfx/nvn'), '-I', str(DM / 'gfx/nvn/include'),
+        subprocess.run(['cc', '-shared', '-fPIC', '-O1', '-Wall', '-Wextra', '-Wno-missing-field-initializers', '-Werror', '-Wno-unused-function', '-I', str(tex), '-I', str(DM / 'gfx/nvn'),
+                        '-I', str(DM / 'gfx/nvn/include'), '-I', str(DM / 'third_party/vulkan-headers/include'),
                         str(src), str(tex / 'nvn_deswizzle.c'), str(tex / 'nvn_bc.c'), str(DM / 'gfx/nvn/nvn_tex.c'), '-lm', '-o', str(lib)],
                        check=True, capture_output=True, text=True)
         L = C.CDLL(str(lib))
@@ -87,6 +95,25 @@ class SmallTextures(unittest.TestCase):
         L.nvn_tex_layout.argtypes = [C.POINTER(Desc), C.POINTER(Layout)]
         L.nvn_bc_decode.argtypes = [C.c_int, C.c_uint, C.c_uint, C.c_uint, C.c_void_p, C.c_size_t, C.c_size_t, C.c_size_t, C.c_void_p, C.c_size_t, C.c_size_t, C.c_size_t]
         L.nvn_bc_decode.restype = C.c_int
+        L.nvn_deswizzle.argtypes = [C.POINTER(Desc), C.c_uint, C.c_uint, C.c_void_p, C.c_void_p, C.c_size_t]
+        L.nvn_deswizzle.restype = C.c_int
+        L.vk_tex_row_kind.argtypes = [C.POINTER(Desc)]
+        L.vk_tex_row_kind.restype = C.c_int
+        L.vk_tex_row0_raw.argtypes = [C.POINTER(Desc), C.c_void_p, C.c_uint64, C.c_uint32, C.c_void_p, C.POINTER(C.c_char_p)]
+        L.vk_tex_row0_raw.restype = C.c_int
+        L.vk_swz_fmt.argtypes = [C.c_int, C.POINTER(C.c_int), C.POINTER(C.c_uint)]
+        L.vk_swz_fmt.restype = C.c_int
+        L.vk_swz_comps.argtypes = [C.c_int]
+        L.vk_swz_comps.restype = C.c_int
+        L.vk_swz_plain.argtypes = [C.POINTER(C.c_int), C.c_int]
+        L.vk_swz_plain.restype = C.c_int
+        L.vk_swz_texels.argtypes = [C.c_int, C.POINTER(C.c_int), C.c_void_p, C.c_uint32, C.c_void_p]
+        L.vk_swz_texels.restype = C.c_int
+        L.vk_tex_swz_row0.argtypes = [C.POINTER(Desc), C.c_void_p, C.c_uint64, C.c_int, C.c_uint, C.POINTER(C.c_int), C.c_void_p, C.c_size_t, C.POINTER(C.c_uint32), C.POINTER(C.c_int),
+                                      C.POINTER(C.c_uint), C.POINTER(C.c_char_p)]
+        L.vk_tex_swz_row0.restype = C.c_int
+        L.vk_depth_float_fmt.argtypes = [C.c_int, C.POINTER(C.c_int), C.POINTER(C.c_uint), C.POINTER(C.c_int)]
+        L.vk_depth_float_fmt.restype = C.c_int
         cls.L = L
 
     @classmethod
@@ -293,6 +320,181 @@ class SmallTextures(unittest.TestCase):
             self.assertEqual(self.L.vk_tex_bc_row_check(C.byref(self.desc(T_2D, nvn, 8, 8)), C.byref(vkf), C.byref(b), C.byref(why)), 1, nvn)
             self.assertEqual((vkf.value, b.value), (vk, bpt), nvn)
 
+
+    # ---- texel buffer rows: kinds, raw rows, channel mappings, depth formats ----
+    def random_storage(self, d, seed):
+        """Block-linear storage of random bytes (every texel, and the padding, random): what nvn_deswizzle makes of it is the truth"""
+        lay = Layout(); self.L.nvn_tex_layout(C.byref(d), C.byref(lay))
+        rnd = random.Random(seed)
+        return (C.c_uint8 * lay.size)(*(rnd.getrandbits(8) for _ in range(lay.size))), lay
+
+    def deswizzled(self, d, layer, pitch, rows, slices=1):
+        out = (C.c_uint8 * (pitch * rows * slices))()
+        self.assertEqual(self.L.nvn_deswizzle(C.byref(d), 0, layer, C.cast(self._mem, C.c_void_p), out, pitch), 0)
+        return bytes(out)
+
+    def raw_row(self, d, mem, size, n):
+        out = (C.c_uint8 * max(1, n * 16))(); why = C.c_char_p()
+        r = self.L.vk_tex_row0_raw(C.byref(d), mem, size, n, out, C.byref(why))
+        return (bytes(out), None) if r else (None, why.value.decode())
+
+    def test_row_kind_takes_every_target_with_a_row(self):
+        for target in (T_1D, T_2D, T_3D, T_1D_ARRAY, T_2D_ARRAY, T_RECT, T_CUBE, T_CUBE_ARRAY):
+            self.assertEqual(self.L.vk_tex_row_kind(C.byref(self.desc(target, N_RGBA8, 8, 8))), 1, target)
+        for target in (T_2D_MS, T_2D_MS_ARRAY, T_BUFFER, 11):
+            self.assertEqual(self.L.vk_tex_row_kind(C.byref(self.desc(target, N_RGBA8, 8, 8))), 0, target)
+        self.assertEqual(self.L.vk_tex_row_kind(C.byref(self.desc(T_2D, N_RGBA8, 8, 8, samples=4))), 0)
+        self.assertEqual(self.L.vk_tex_row_kind(C.byref(self.desc(T_2D, N_RGBA8, 8, 8, samples=1))), 1)
+
+    def test_raw_row0_equals_row0_of_a_whole_deswizzle(self):
+        # (target, nvn format, width, height, depth, bytes a texel): rows across several GOB columns, layer 0 of arrays and cubes, slice 0 of a 3D texture, 1D rows
+        cases = ((T_2D, N_RGBA8, 100, 37, 1, 4), (T_2D, N_R8, 300, 5, 1, 1), (T_2D, 0x2E, 50, 9, 1, 16), (T_2D, 0x29, 3, 3, 1, 8), (T_3D, N_RGBA8, 20, 12, 7, 4),
+                 (T_3D, N_R32F, 70, 40, 3, 4), (T_2D_ARRAY, 0x29, 33, 17, 3, 8), (T_CUBE, N_RGBA8, 16, 16, 1, 4), (T_CUBE_ARRAY, N_RGBA8, 8, 8, 12, 4), (T_1D, N_RGBA8, 700, 1, 1, 4),
+                 (T_1D_ARRAY, N_R32F, 90, 4, 1, 4), (T_RECT, N_RGBA8, 24, 24, 1, 4))
+        for i, (target, nvn, w, h, depth, bpb) in enumerate(cases):
+            with self.subTest(target=target, nvn=hex(nvn), w=w, h=h):
+                d = self.desc(target, nvn, w, h, depth)
+                mem, lay = self.random_storage(d, 100 + i); self._mem = mem
+                rows = 1 if target in (T_1D, T_1D_ARRAY) else h
+                truth = self.deswizzled(d, 0, w * bpb, rows, depth if target == T_3D else 1)[:w * bpb]
+                got, why = self.raw_row(d, mem, lay.size, w)
+                self.assertIsNone(why)
+                self.assertEqual(got[:w * bpb], truth)
+                if w * bpb > 64: self.assertNotEqual(bytes(mem[:w * bpb]), truth)   # (the storage's first bytes are not the row: GOB order)
+        # a shorter read: the first texels
+        d = self.desc(T_2D, N_RGBA8, 100, 37); mem, lay = self.random_storage(d, 7); self._mem = mem
+        got, why = self.raw_row(d, mem, lay.size, 3); self.assertEqual(got[:12], self.deswizzled(d, 0, 400, 37)[:12])
+
+    def test_raw_row0_refusals(self):
+        d = self.desc(T_2D, N_RGBA8, 16, 16); mem, lay = self.random_storage(d, 1)
+        for flag in (LINEAR, SPARSE, 0x40):
+            got, why = self.raw_row(self.desc(T_2D, N_RGBA8, 16, 16, flags=flag), mem, lay.size, 16)
+            self.assertIsNone(got); self.assertIn('linear or sparse', why)
+        got, why = self.raw_row(d, mem, lay.size - 1, 16); self.assertIn('smaller', why)
+        got, why = self.raw_row(d, mem, lay.size, 17); self.assertIn('row is shorter', why)          # (past the row)
+        got, why = self.raw_row(self.desc(T_2D, N_RGBA8, 16, 16, samples=4), mem, lay.size, 16); self.assertIn('refused', why)
+        got, why = self.raw_row(self.desc(T_2D, N_BC1_RGBA, 16, 16), mem, lay.size, 4); self.assertIsNone(got); self.assertIn('block-compressed', why)   # (blocks of 4x4: no texels of a row)
+        self.assertEqual(self.L.vk_tex_row0_raw(C.byref(d), None, lay.size, 4, (C.c_uint8 * 64)(), C.byref(C.c_char_p())), 0)
+
+    def plain(self, sw, n):
+        return self.L.vk_swz_plain((C.c_int * 4)(*sw), n)
+
+    def test_swizzle_plain_once_missing_components_are_filled(self):
+        self.assertEqual(self.plain((IDN, IDN, IDN, IDN), 4), 1)
+        self.assertEqual(self.plain((SR, SG, SB, SA), 4), 1)
+        self.assertEqual(self.plain((SB, SG, SR, SA), 4), 0)
+        self.assertEqual(self.plain((SR, SG, SB, ONE), 4), 0)     # RGBX over RGBA8 texels: alpha moves
+        self.assertEqual(self.plain((SR, ZERO, ZERO, ONE), 1), 1)  # an R format reads (r, 0, 0, 1) anyway
+        self.assertEqual(self.plain((SR, SG, SB, SA), 1), 1)       # its missing G, B, A read 0, 0, 1
+        self.assertEqual(self.plain((SR, IDN, IDN, IDN), 1), 1)
+        self.assertEqual(self.plain((SR, SR, SR, SR), 1), 0)
+        self.assertEqual(self.plain((SR, ZERO, ZERO, ZERO), 1), 0)
+        self.assertEqual(self.plain((ONE, ZERO, ZERO, ONE), 1), 0)
+        self.assertEqual(self.plain((SR, SG, ZERO, ONE), 2), 1)
+        self.assertEqual(self.plain((SG, SR, ZERO, ONE), 2), 0)
+        self.assertEqual(self.L.vk_swz_comps(R8), 1); self.assertEqual(self.L.vk_swz_comps(RG8), 2); self.assertEqual(self.L.vk_swz_comps(RGBA8), 4)
+        self.assertEqual(self.L.vk_swz_comps(R32F), 1); self.assertEqual(self.L.vk_swz_comps(BGRA8), 4); self.assertEqual(self.L.vk_swz_comps(A2B10G10R10), 4)   # (unknown: every channel counts)
+
+    def mapped(self, vk, sw, src, n):
+        vkf, bpt = C.c_int(), C.c_uint()
+        self.assertEqual(self.L.vk_swz_fmt(vk, C.byref(vkf), C.byref(bpt)), 1)
+        out = (C.c_uint8 * (n * bpt.value))(); inb = (C.c_uint8 * len(src)).from_buffer_copy(src)
+        self.assertEqual(self.L.vk_swz_texels(vk, (C.c_int * 4)(*sw), inb, n, out), 1)
+        return bytes(out), vkf.value, bpt.value
+
+    def test_swizzle_applied_per_texel(self):
+        self.assertEqual(self.mapped(RGBA8, (SB, SG, SR, SA), b'\x01\x02\x03\x04\x05\x06\x07\x08', 2), (b'\x03\x02\x01\x04\x07\x06\x05\x08', RGBA8, 4))
+        self.assertEqual(self.mapped(RGBA8, (SR, SR, SR, ONE), b'\x10\x20\x30\x40', 1)[0], b'\x10\x10\x10\xff')
+        self.assertEqual(self.mapped(RGBA8, (ZERO, ONE, IDN, IDN), b'\x10\x20\x30\x40', 1)[0], b'\x00\xff\x30\x40')
+        self.assertEqual(self.mapped(R8, (SR, SR, SR, SR), b'\x11\x22', 2), (b'\x11\x11\x11\x11\x22\x22\x22\x22', RGBA8, 4))   # (a one-component format: four-component texels)
+        self.assertEqual(self.mapped(R8, (ZERO, SG, SR, SA), b'\x7e', 1)[0], b'\x00\x00\x7e\xff')                            # (G missing: 0, A missing: one)
+        self.assertEqual(self.mapped(R8_SNORM, (ONE, SR, ZERO, ONE), b'\x80', 1), (b'\x7f\x80\x00\x7f', RGBA8_SNORM, 4))
+        self.assertEqual(self.mapped(R8_UINT, (ONE, SR, SA, ZERO), b'\xc8', 1), (b'\x01\xc8\x01\x00', RGBA8_UINT, 4))
+        half = struct.pack('<eeee', 0.25, 0.5, 0.75, -2.0)
+        got, vkf, bpt = self.mapped(RGBA16F, (SA, ONE, ZERO, SR), half, 1)
+        self.assertEqual((struct.unpack('<eeee', got), vkf, bpt), ((-2.0, 1.0, 0.0, 0.25), RGBA16F, 8))
+        got, vkf, bpt = self.mapped(R32F, (SR, SG, ONE, ZERO), struct.pack('<f', 0.375), 1)
+        self.assertEqual((struct.unpack('<ffff', got), vkf, bpt), ((0.375, 0.0, 1.0, 0.0), RGBA32F, 16))
+        got, vkf, bpt = self.mapped(RGBA32F, (SG, SB, SA, SR), struct.pack('<ffff', 1, 2, 3, 4), 1)
+        self.assertEqual(struct.unpack('<ffff', got), (2.0, 3.0, 4.0, 1.0))
+        self.assertEqual(struct.unpack('<HHHH', self.mapped(R16U, (ONE, SR, ZERO, SA), struct.pack('<H', 0x1234), 1)[0]), (0xffff, 0x1234, 0, 0xffff))
+        self.assertEqual(self.mapped(R16U, (SR,) * 4, b'\x00\x00', 1)[1:], (RGBA16_UNORM, 8))
+        self.assertEqual(struct.unpack('<IIII', self.mapped(R32UI, (ONE, SR, ZERO, ONE), struct.pack('<I', 0xdeadbeef), 1)[0]), (1, 0xdeadbeef, 0, 1))
+        vkf, bpt = C.c_int(), C.c_uint()
+        # BGRA8: its channels where they sit (B, G, R, A in memory), written R, G, B, A in RGBA8
+        self.assertEqual(self.mapped(BGRA8, (SR, SG, SB, SA), b'\x01\x02\x03\x04', 1), (b'\x03\x02\x01\x04', RGBA8, 4))
+        self.assertEqual(self.mapped(BGRA8, (SB, SB, SR, ONE), b'\x01\x02\x03\x04', 1)[0], b'\x01\x01\x03\xff')
+        for vk in (RGBA8_SRGB, A2B10G10R10, R5G6B5, BC1, D16, D32F):   # (sRGB, packed, compressed and depth formats are not mapped)
+            self.assertEqual(self.L.vk_swz_fmt(vk, C.byref(vkf), C.byref(bpt)), 0, vk)
+            self.assertEqual(self.L.vk_swz_texels(vk, (C.c_int * 4)(SR, SG, SB, SA), (C.c_uint8 * 16)(), 1, (C.c_uint8 * 64)()), 0, vk)
+
+    def swz_row(self, d, mem, size, vk, bpb, sw, cap=65536):
+        row = (C.c_uint8 * cap)(); n = C.c_uint32(); vkf = C.c_int(); bpt = C.c_uint(); why = C.c_char_p()
+        r = self.L.vk_tex_swz_row0(C.byref(d), mem, size, vk, bpb, (C.c_int * 4)(*sw), row, cap, C.byref(n), C.byref(vkf), C.byref(bpt), C.byref(why))
+        if not r: return None, why.value.decode()
+        return (bytes(row[:n.value * bpt.value]), n.value, vkf.value, bpt.value), None
+
+    def test_swizzled_row0_from_guest_storage(self):
+        # the game's case: a 4x4 RGBA8 texture with a mapping, its row 0 read from its block-linear storage and mapped
+        d = self.desc(T_2D, N_RGBA8, 4, 4); mem, lay = self.storage(d, 1)
+        lin = bytes(range(64)); self.put(d, mem, 0, lin, 16)
+        got, why = self.swz_row(d, mem, lay.size, RGBA8, 4, (SB, SG, SR, ONE))
+        self.assertIsNone(why)
+        row, n, vkf, bpt = got
+        self.assertEqual((n, vkf, bpt), (4, RGBA8, 4))
+        self.assertEqual(row, b''.join(bytes((lin[4 * x + 2], lin[4 * x + 1], lin[4 * x], 0xff)) for x in range(4)))
+        # an R8 texture under (R, R, R, R): RGBA8 texels; capped at what the buffer holds
+        d = self.desc(T_2D, N_R8, 300, 5); mem, lay = self.random_storage(d, 3); self._mem = mem
+        truth = self.deswizzled(d, 0, 300, 5)[:300]
+        got, why = self.swz_row(d, mem, lay.size, R8, 1, (SR, SR, SR, SR))
+        self.assertEqual(got[1:], (300, RGBA8, 4)); self.assertEqual(got[0], b''.join(bytes((v, v, v, v)) for v in truth))
+        got, why = self.swz_row(d, mem, lay.size, R8, 1, (SR, SR, SR, SR), cap=64)
+        self.assertEqual(got[1], 16); self.assertEqual(got[0], b''.join(bytes((v, v, v, v)) for v in truth[:16]))
+        # a 3D texture's slice 0 and a cube's face 0 (case 2 and case 1 together)
+        for target, depth in ((T_3D, 4), (T_CUBE, 1)):
+            d = self.desc(target, 0x29, 8, 8, depth); mem, lay = self.random_storage(d, target); self._mem = mem
+            truth = self.deswizzled(d, 0, 64, 8, depth if target == T_3D else 1)[:64]
+            got, why = self.swz_row(d, mem, lay.size, RGBA16F, 8, (SA, SB, SG, SR))
+            self.assertIsNone(why, target)
+            self.assertEqual(got[0], b''.join(truth[8 * x + 6:8 * x + 8] + truth[8 * x + 4:8 * x + 6] + truth[8 * x + 2:8 * x + 4] + truth[8 * x:8 * x + 2] for x in range(8)), target)
+        # a view of another format of the same texel size reads the storage's bytes in it (R32F over RGBA8), mapped into RGBA32F
+        d = self.desc(T_2D, N_RGBA8, 4, 4); mem, lay = self.storage(d, 1); self.put(d, mem, 0, struct.pack('<16f', *range(16)), 16)
+        got, why = self.swz_row(d, mem, lay.size, R32F, 4, (SR, SR, ZERO, ONE))
+        self.assertEqual(struct.unpack('<16f', got[0]), (0, 0, 0, 1, 1, 1, 0, 1, 2, 2, 0, 1, 3, 3, 0, 1))
+
+    def test_swizzled_row0_refusals(self):
+        d = self.desc(T_2D, N_RGBA8, 4, 4); mem, lay = self.storage(d, 1)
+        sw = (SB, SG, SR, SA)
+        self.assertIn('channels the CPU maps', self.swz_row(d, mem, lay.size, RGBA8_SRGB, 4, sw)[1])
+        self.assertIn('channels the CPU maps', self.swz_row(d, mem, lay.size, A2B10G10R10, 4, sw)[1])
+        self.assertIn('channels the CPU maps', self.swz_row(d, mem, lay.size, RGBA8, 8, sw)[1])   # (not the format's texel size)
+        self.assertIn('linear or sparse', self.swz_row(self.desc(T_2D, N_RGBA8, 4, 4, flags=LINEAR), mem, lay.size, RGBA8, 4, sw)[1])
+        self.assertIn('linear or sparse', self.swz_row(self.desc(T_2D, N_RGBA8, 4, 4, flags=SPARSE), mem, lay.size, RGBA8, 4, sw)[1])
+        self.assertIn('smaller', self.swz_row(d, mem, lay.size - 1, RGBA8, 4, sw)[1])
+        self.assertIn('multisampled', self.swz_row(self.desc(T_2D, N_RGBA8, 4, 4, samples=4), mem, lay.size, RGBA8, 4, sw)[1])
+        self.assertIn('multisampled', self.swz_row(self.desc(T_BUFFER, N_RGBA8, 4, 1), mem, lay.size, RGBA8, 4, sw)[1])
+        self.assertIn('does not fit', self.swz_row(d, mem, lay.size, RGBA8, 4, sw, cap=3)[1])
+        self.assertIn('no storage', self.swz_row(d, None, lay.size, RGBA8, 4, sw)[1])
+
+    def test_depth_formats_read_as_floats(self):
+        view, b, conv = C.c_int(), C.c_uint(), C.c_int()
+        for host, want in ((D16, (R16U, 2, 0)), (D32F, (R32F, 4, 0)), (D32FS8, (R32F, 4, 0)), (X8_D24, (R32F, 4, 1)), (D24S8, (R32F, 4, 1))):
+            self.assertEqual(self.L.vk_depth_float_fmt(host, C.byref(view), C.byref(b), C.byref(conv)), 1, host)
+            self.assertEqual((view.value, b.value, conv.value), want, host)
+        for host in (S8, RGBA8, R32F, 0):
+            self.assertEqual(self.L.vk_depth_float_fmt(host, C.byref(view), C.byref(b), C.byref(conv)), 0, host)
+
+    def test_bc_row0_of_layer_0_and_slice_0(self):
+        # case 2 for block-compressed textures: layer 0 of an array or a cube, slice 0 of a 3D texture; equal to a decode of that layer / slice's first block row
+        for target, depth in ((T_2D_ARRAY, 3), (T_CUBE, 1), (T_CUBE_ARRAY, 6), (T_3D, 4)):
+            with self.subTest(target=target):
+                d = self.desc(target, N_BC1_RGBA, 8, 8, depth); mem, lay = self.random_storage(d, 40 + target); self._mem = mem
+                blocks = self.deswizzled(d, 0, 16, 2, depth if target == T_3D else 1)[:32]   # (8x8 BC1: 2 x 2 blocks of 8 bytes; slice / layer 0)
+                got, why = self.row0(d, mem, lay.size)
+                self.assertIsNone(why)
+                self.assertEqual(got[0], self.full_decode(N_BC1_RGBA, 8, 8, blocks, 16, 2, 4)[:32])
+        got, why = self.row0(self.desc(T_2D, N_BC1_RGBA, 8, 8, samples=4), (C.c_uint8 * 4096)(), 4096)
+        self.assertIsNone(got); self.assertIn('multisampled', why.decode())
 
 if __name__ == '__main__':
     unittest.main()

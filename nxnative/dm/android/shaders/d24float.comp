@@ -1,0 +1,13 @@
+#version 450
+// D24 depth words to floats, in place (gfx_vk_tex.c "depth texels as floats"): a D24 image's depth aspect copied to a buffer (vkCmdCopyImageToBuffer of X8_D24_UNORM_PACK32 or of
+// D24_UNORM_S8_UINT's depth) holds the depth in the low 24 bits of a 32-bit word, its top 8 bits undefined. Each word becomes the float the depth reads as (d / (2^24 - 1), as a UNORM
+// is read; 0xffffff exactly 1.0, which a division within the spec's 2.5 ULP need not give), so an R32_SFLOAT texel buffer view or image of the words reads the depth as a sampler would
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer Words { uint w[]; };
+layout(push_constant) uniform P { uint n; } p;
+void main() {
+    uint i = gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u + gl_GlobalInvocationID.x;   // rows of groups past 65,535
+    if (i >= p.n) return;
+    uint d = w[i] & 0xffffffu;
+    w[i] = floatBitsToUint(d == 0xffffffu ? 1.0 : float(d) / 16777215.0);
+}

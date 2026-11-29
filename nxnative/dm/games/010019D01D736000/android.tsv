@@ -13,3 +13,6 @@ env	DM_VK_ZC_CHUNK_MB=128
 # Its final colour pass grades through a 32x32x32 RGBA8 LUT the CPU filled, made with IMAGE set (a CPU_UNCACHED | GPU_CACHED pool); left out as a GPU-written
 # image of zeros, the 3D map behind the strategy screen's menus graded to black (2026-11-29, Retroid Pocket 6, 1.0.1-13)
 env	DM_NVN_CPU_IMAGE3D_FIRST_USE=1
+# Its battle terrain blends its materials by a 256x256x4 RGBA8 IMAGE array the CPU filled the same way (and its city trees): read as zeros the ground was black under
+# the fog (2026-11-29, 1.0.1-17). Every target, not only 3D
+env	DM_NVN_CPU_IMAGE_FIRST_USE=1
