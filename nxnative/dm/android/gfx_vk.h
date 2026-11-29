@@ -167,7 +167,8 @@ struct vkimg {
     uint64_t cgen;                    // its content's generation: one more at each fill recorded on the CPU's side (an upload, a linear copy, a movie frame, the first-use clear; gfx_vk_tex.c)
     vkimg_t *as3d;                    // a 1D, 2D or cube image (or an array of them) a shader declares a 3D image over: its copy, one layer of it as a 3D image of depth 1 (gfx_vk_tex.c "3D reads of 2D textures"; a depth image's in a colour format of its depth), freed with it
     uint64_t as3d_cgen, as3d_frame, as3d_up;   // such a copy: its image's cgen + 1, the present + 1 and the upload command buffer (g_up_gen) at its last copy into it (0: never copied)
-    uint32_t as3d_layer, as3d_base;   // and the layer of its image it holds, and the first of its image's levels (a texture larger than the device's 3D images: from the first level one holds, as3d_new; 0 all)
+    uint32_t as3d_layer, as3d_base, as3d_down;   // and the layer of its image it holds, the first of its image's levels (a texture larger than the device's 3D images or the cap: from the first level one holds,
+                                      // as3d_new; 0 all), and how many times that level was halved on the CPU where none fits (as3d_down_fill; 0 none: copied by the GPU or decoded)
     int as3d_no;                      // why the image has no such copy (gfx_vk_tex.c as3d_why), 0 none refused
     vkimg_t *shp[5];                  // an image a sampled binding of another kind reads where Vulkan has no view of it (a 2D one over a 3D or 1D image, a 1D one over a 2D, 3D or cube one, a cube one over a
                                       // square 2D one): its copy in each shape it is read in, by shape (gfx_vk_tex.c "reads in another shape": SHP_*, [0] none; kept, none replaced), freed with it
@@ -203,6 +204,7 @@ extern uint64_t g_tb2d_made, g_tb2d_copies, g_tb2d_binds, g_tb2d_evicted;   // s
 extern uint64_t g_tb2d_bc_rows, g_tb2d_swz_rows, g_tb2d_depth_rows, g_tb2d_swz_gpu_rows;   // of the copies: rows of block-compressed textures decoded on the CPU, rows channel-mapped on the CPU, rows of a depth texture's depth, rows channel-mapped on the GPU
 enum { TB2D_GPU, TB2D_BC, TB2D_SWZ, TB2D_DEPTH, TB2D_SWZ_GPU };   // how vk_tbuf_view_2d's row is filled: copied by the GPU, decoded from blocks on the CPU, read and channel-mapped on the CPU, a depth texture's depth as floats, copied and channel-mapped on the GPU
 extern __thread uint32_t vk_tb2d_texels; extern __thread int vk_tb2d_vkfmt, vk_tb2d_how;   // the last vk_tbuf_view_2d's row: its texels, the view's VkFormat (0: no view) and how it is filled (TB2D_*)
+extern __thread int vk_tb2d_sw[4];   // and the mapping it reads the texture's channels by (VK_COMPONENT_SWIZZLE_*; all IDENTITY before it is known): tbuf_desc_for's [RED] line names it
 VkFormat vk_int_fmt(uint32_t bytes, int sint);   // the uint (or sint) format of a texel size (1, 2, 4, 8, 16 bytes) that can be stored into; VK_FORMAT_UNDEFINED when none (gfx_vk_tex.c)
 void vk_watch(const vkimg_t *im, const char *what);   // DM_VK_WATCH (gfx_vk_exec.c)
 vkimg_t *vk_tex_by_id(int tid, const view_t **view_out, const tex_t **tex_out);   // registered texture ID → image (NULL if none)

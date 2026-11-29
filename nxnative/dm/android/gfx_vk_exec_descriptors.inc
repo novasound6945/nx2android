@@ -618,8 +618,12 @@ static VkBufferView tbuf_desc_for(int st, const dmsv_bind *b, uint64_t h, int *n
         static uint64_t seen[64]; static int ns; uint64_t key = S.sh[st] ? S.sh[st]->key : 0, id = key ^ (uint64_t)(uint16_t)b->reg << 48; int dup = 0;
         for (int j = 0; j < ns; j++) dup |= seen[j] == id;
         if (!dup && ns < 64) { seen[ns++] = id;
-            LOG("[RED] [vk] shader %016llx reads texture slot %d as a texel buffer (the answer table says buffer) but a texture of target %d (nvn format %#x, %ux%u) is bound there: it reads zeros%s%s%s",
-                (unsigned long long)key, (int)b->reg, (int)t->d.target, t->d.format, t->d.width, t->d.height, why ? " (no row copy of it: " : "", why ? why : "", why ? ")" : ""); }
+            // the format the row would be read in (a view's of the texture's texel size: an sRGB or a packed one is not in the CPU's table) and the mapping, so a refusal says what it met
+            char rd[96] = "";
+            if (why) { char sel[5]; for (int c = 0; c < 4; c++) { int sv = vk_tb2d_sw[c]; sel[c] = sv == 1 ? '0' : sv == 2 ? '1' : sv >= 3 && sv <= 6 ? "RGBA"[sv - 3] : "RGBA"[c]; } sel[4] = 0;
+                snprintf(rd, sizeof rd, " (read as nvn format %#x, its channels selected %s)", v && v->set_format ? v->format : t->d.format, sel); }
+            LOG("[RED] [vk] shader %016llx reads texture slot %d as a texel buffer (the answer table says buffer) but a texture of target %d (nvn format %#x, %ux%u) is bound there: it reads zeros%s%s%s%s",
+                (unsigned long long)key, (int)b->reg, (int)t->d.target, t->d.format, t->d.width, t->d.height, why ? " (no row copy of it: " : "", why ? why : "", why ? ")" : "", rd); }
     }
     return bv;
 }

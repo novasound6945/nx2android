@@ -28,6 +28,7 @@ STUBS = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include "nxnative/dm/gfx/nvn/nvn_obj.h"
 static char logs[64][768]; static int nlog, nred;   // the replay's log lines (VKLOG, LOG), the [RED] ones counted
 static void capture(const char *fmt, ...) { va_list ap; va_start(ap, fmt); char *l = logs[nlog++ % 64]; vsnprintf(l, sizeof logs[0], fmt, ap); va_end(ap); if (strstr(l, "[RED]")) nred++; }
@@ -55,7 +56,7 @@ static void fmts(void) {
     fmt(0x34, VK_FORMAT_D32_SFLOAT, 4, 0, 0); FMTS[0x34].depth = 1;
     fmt(0x31, VK_FORMAT_S8_UINT, 1, 1, 0); FMTS[0x31].stencil = 1; fmt(0x32, VK_FORMAT_D16_UNORM, 2, 0, 0); FMTS[0x32].depth = 1;
     fmt(0x33, VK_FORMAT_X8_D24_UNORM_PACK32, 4, 0, 0); FMTS[0x33].depth = 1; fmt(0x35, VK_FORMAT_D24_UNORM_S8_UINT, 4, 0, 0); FMTS[0x35].depth = FMTS[0x35].stencil = 1;
-    fmt(0x9A, VK_FORMAT_B8G8R8A8_UNORM, 4, 0, 0);
+    fmt(0x9A, VK_FORMAT_B8G8R8A8_UNORM, 4, 0, 0); fmt(0x9C, VK_FORMAT_B8G8R8A8_SRGB, 4, 0, 0); fmt(0x3D, VK_FORMAT_A2B10G10R10_UNORM_PACK32, 4, 0, 0);
     fmt(0x41, VK_FORMAT_BC1_RGB_UNORM_BLOCK, 8, 0, 0); FMTS[0x41].bw = FMTS[0x41].bh = 4; FMTS[0x41].compressed = 1;
 }
 static const vkfmt_t *vk_fmt(int f) { return f > 0 && f < 0x9D && FMTS[f].kind ? &FMTS[f] : NULL; }
@@ -113,10 +114,10 @@ static VkBuffer stage_image(VkCommandBuffer cb, const vkimg_t *im, const VkBuffe
 // shader's are tests/test_vk_small_tex.py's subject): W, what it was given; its buffer and the mapped texels' offset in it, or none (sw_refuse: no scratch buffer; sw_bad: no pipeline)
 #define SWZ_BUF ((VkBuffer)(uintptr_t)0x5e)
 enum { SWZ_OFF = 4096 };
-static int sw_refuse, sw_bad, nsw_init, nswz_gpu; static uint32_t sw_n, sw_one, sw_codes; static unsigned sw_nc, sw_cb; static VkImage sw_img;
+static int sw_refuse, sw_bad, nsw_init, nswz_gpu, sw_srgb; static uint32_t sw_n, sw_one, sw_codes; static unsigned sw_nc, sw_cb; static VkImage sw_img;
 static int swz_init(void) { nsw_init++; return !sw_bad; }
-static VkBuffer stage_swz(VkCommandBuffer ucb, const vkimg_t *im, uint32_t n, unsigned nc, unsigned cb, uint32_t one, uint32_t codes, VkDeviceSize *off) {
-    assert(ucb == UPLOAD_CB && !sw_bad); note('W', ucb, 0); nswz_gpu++; sw_img = im->img; sw_n = n; sw_nc = nc; sw_cb = cb; sw_one = one; sw_codes = codes;
+static VkBuffer stage_swz(VkCommandBuffer ucb, const vkimg_t *im, uint32_t n, unsigned nc, unsigned cb, uint32_t one, uint32_t codes, int srgb, VkDeviceSize *off) {
+    assert(ucb == UPLOAD_CB && !sw_bad); note('W', ucb, 0); nswz_gpu++; sw_img = im->img; sw_n = n; sw_nc = nc; sw_cb = cb; sw_one = one; sw_codes = codes; sw_srgb = srgb;
     if (sw_refuse) return VK_NULL_HANDLE;
     *off = SWZ_OFF; return SWZ_BUF; }
 static uintptr_t handles = 1000; static VkBufferCreateInfo made_bi; static int nbuf, buf_refuse, nbuf_destroyed, nmem_freed; static VkBuffer bound_buf; static VkDeviceMemory bound_mem;
@@ -245,19 +246,26 @@ int main(void) {
     vkimg_t *bc = image(0x41, 64, 64, VK_IMAGE_VIEW_TYPE_2D); use(bc, NVN_TEXTURE_TARGET_2D); assert(!bind(RK_TBUF, 7, 0) && nred == 2 && strstr(last_log(), "its format is not an uncompressed colour or depth format"));
     //    RGBX8 (alpha read as one) with no guest storage to map its row from: taken, its row mapped on the GPU from its image (case 20; case 16 maps such rows on the CPU)
     vkimg_t *x8 = image(0x6D, 8, 8, VK_IMAGE_VIEW_TYPE_2D); use(x8, NVN_TEXTURE_TARGET_2D); assert(bind(RK_TBUF, 8, 0) && x8->tb2d && nred == 2 && sw_codes == (0u | 1u << 4 | 2u << 8 | 5u << 12)); c = nbuf;
-    vkimg_t *srgb = image(0x38, 8, 8, VK_IMAGE_VIEW_TYPE_2D); use(srgb, NVN_TEXTURE_TARGET_2D); assert(!bind(RK_TBUF, 9, 0) && !srgb->tb2d && nbuf == c && nred == 3 && strstr(last_log(), "the device has no texel buffer of its format"));
-    vkimg_t *sten = image(0x31, 8, 8, VK_IMAGE_VIEW_TYPE_2D); use(sten, NVN_TEXTURE_TARGET_2D); assert(!bind(RK_TBUF, 10, 0) && nred == 4 && strstr(last_log(), "(no row copy of it: a stencil texture"));
+    //    an sRGB texture (no device has an sRGB texel buffer), its plain mapping too: its row as linear values in RGBA16F, here mapped on the GPU (no guest storage; case 20)
+    vkimg_t *srgb = image(0x38, 8, 8, VK_IMAGE_VIEW_TYPE_2D); use(srgb, NVN_TEXTURE_TARGET_2D);
+    assert(bind(RK_TBUF, 9, 0) && srgb->tb2d && nred == 2 && last_bview.format == VK_FORMAT_R16G16B16A16_SFLOAT && sw_srgb == 1 && sw_codes == (0u | 1u << 4 | 2u << 8 | 3u << 12) && sw_one == 0x3c00); c = nbuf;
+    vkimg_t *sten = image(0x31, 8, 8, VK_IMAGE_VIEW_TYPE_2D); use(sten, NVN_TEXTURE_TARGET_2D); assert(!bind(RK_TBUF, 10, 0) && nred == 3 && strstr(last_log(), "(no row copy of it: a stencil texture"));
     //    the registration says so (multisample): no image is made or uploaded for the binding (vk_tex); the image says so (a multisampled image behind a single-sample registration): refused after it
     int nt = ntex;
-    vkimg_t *ms = image(0x25, 8, 8, VK_IMAGE_VIEW_TYPE_2D); ms->samples = 4; use(ms, NVN_TEXTURE_TARGET_2D_MULTISAMPLE); cur_tex.d.samples = 4; assert(!bind(RK_TBUF, 12, 0) && nred == 5 && strstr(last_log(), "(no row copy of it: multisampled, or of a target with no row 0 to read)"));
+    vkimg_t *ms = image(0x25, 8, 8, VK_IMAGE_VIEW_TYPE_2D); ms->samples = 4; use(ms, NVN_TEXTURE_TARGET_2D_MULTISAMPLE); cur_tex.d.samples = 4; assert(!bind(RK_TBUF, 12, 0) && nred == 4 && strstr(last_log(), "(no row copy of it: multisampled, or of a target with no row 0 to read)"));
     assert(ntex == nt);
-    vkimg_t *msi = image(0x25, 8, 8, VK_IMAGE_VIEW_TYPE_2D); msi->samples = 4; use(msi, NVN_TEXTURE_TARGET_2D); assert(!bind(RK_TBUF, 11, 0) && nred == 6 && strstr(last_log(), "multisampled") && ntex == nt + 1 && !msi->tb2d);
+    vkimg_t *msi = image(0x25, 8, 8, VK_IMAGE_VIEW_TYPE_2D); msi->samples = 4; use(msi, NVN_TEXTURE_TARGET_2D); assert(!bind(RK_TBUF, 11, 0) && nred == 5 && strstr(last_log(), "multisampled") && ntex == nt + 1 && !msi->tb2d);
     //    an identity swizzle set on the texture moves no channel: taken
     vkimg_t *sw = image(0x25, 8, 8, VK_IMAGE_VIEW_TYPE_2D); use(sw, NVN_TEXTURE_TARGET_2D); cur_tex.set_swz = 1; cur_tex.swz = 2 | 3 << 3 | 4 << 6 | 5 << 9; assert(bind(RK_TBUF, 14, 0) && sw->tb2d);
-    submission(); cur_tex.swz = 4 | 3 << 3 | 2 << 6 | 5 << 9; assert(bind(RK_TBUF, 15, 0) && nred == 6 && ops_since(0, 'W') == 1 && sw_codes == (2u | 1u << 4 | 0u << 8 | 3u << 12));   // (BGRA with no guest storage: mapped on the GPU)
+    submission(); cur_tex.swz = 4 | 3 << 3 | 2 << 6 | 5 << 9; assert(bind(RK_TBUF, 15, 0) && nred == 5 && ops_since(0, 'W') == 1 && sw_codes == (2u | 1u << 4 | 0u << 8 | 3u << 12));   // (BGRA with no guest storage: mapped on the GPU)
     //    the buffer cannot be made: refused once, not tried at every read
     buf_refuse = 1; vkimg_t *nob = image(0x25, 8, 8, VK_IMAGE_VIEW_TYPE_2D); use(nob, NVN_TEXTURE_TARGET_2D); assert(!bind(RK_TBUF, 16, 0) && nob->tb2d_no == 2 && strstr(last_log(), "its buffer could not be made"));
-    buf_refuse = 0; assert(!bind(RK_TBUF, 16, 0) && nbuf == c + 1);   // (c + 1: sw's copy; x8's before c)
+    buf_refuse = 0; assert(!bind(RK_TBUF, 16, 0) && nbuf == c + 1);   // (c + 1: sw's copy; x8's and srgb's before c)
+    //    what still has no copy names the format the row would be read in and the mapping: a view of a packed format (A2B10G10R10 over RGBA8) with a mapping
+    vkimg_t *pk = image(0x25, 8, 8, VK_IMAGE_VIEW_TYPE_2D); use(pk, NVN_TEXTURE_TARGET_2D); has_view = 1; memset(&cur_view, 0, sizeof cur_view); cur_view.set_format = 1; cur_view.format = 0x3D;
+    cur_tex.set_swz = 1; cur_tex.swz = 4 | 3 << 3 | 2 << 6 | 1 << 9; nred = 0;
+    assert(!bind(RK_TBUF, 17, 0) && nred == 1 && strstr(last_log(), "(no row copy of it: its channels are swizzled (a texel buffer view has no channel mapping) and its format is not one whose channels the CPU maps) (read as nvn format 0x3d, its channels selected BGR1)"));
+    has_view = 0; nred = 6;   // (the count this case went on from)
     // 8b. a 3D texture, a 2D array, a cube, a cube array and a 1D array (RotK8 Remake's d07ed992f95ff00f, slot 2: a 1x1 RGBA8 3D texture): row 0 of level 0 of slice 0 / layer 0 /
     //     face 0, the same copy of a w x 1 x 1 region at layer 0 and depth 0, which the line names; no [RED]
     nred = 0; submission();
@@ -376,21 +384,22 @@ int main(void) {
     use(nomem, NVN_TEXTURE_TARGET_2D); cur_tex.mem = guest; cur_tex.set_swz = 1; cur_tex.swz = BGR1; sparse_flag = 1; nomem->cgen++; submission();
     assert(bind(RK_TBUF, 37, 0) && !nred && ops_since(0, 'W') == 1 && swz_calls == sc0); sparse_flag = 0;
     assert(ntex == nt2 + 3);   // (the image looked up for each)
-    vkimg_t *bg = image(0x38, 4, 4, VK_IMAGE_VIEW_TYPE_2D); use(bg, NVN_TEXTURE_TARGET_2D); cur_tex.mem = guest; cur_tex.set_swz = 1; cur_tex.swz = 2 | 2 << 3 | 2 << 6 | 1 << 9;
-    assert(!bind(RK_TBUF, 38, 0) && nred == 1 && strstr(last_log(), "and its format is not one whose channels the CPU maps"));   // (RGBA8 sRGB: no sRGB texel buffer to write it in)
+    //     RGBA8 sRGB (no texel buffer of it): read and mapped on the CPU into linear halves (RGBA16F; the bytes: tests/test_vk_small_tex.py)
+    vkimg_t *bg = image(0x38, 4, 4, VK_IMAGE_VIEW_TYPE_2D); use(bg, NVN_TEXTURE_TARGET_2D); cur_tex.mem = guest; cur_tex.L.size = sizeof guest; cur_tex.set_swz = 1; cur_tex.swz = 2 | 2 << 3 | 2 << 6 | 1 << 9; sc0 = swz_calls;
+    assert(bind(RK_TBUF, 38, 0) && !nred && swz_calls == sc0 + 1 && swz_vk == VK_FORMAT_R8G8B8A8_SRGB && last_bview.format == VK_FORMAT_R16G16B16A16_SFLOAT && g_num == 0 && kopy_r.size == 32);
     //     BGRA8 is mapped where its channels sit (B, G, R, A in memory), into RGBA8 texels
     vkimg_t *bgra = image(0x9A, 4, 4, VK_IMAGE_VIEW_TYPE_2D); use(bgra, NVN_TEXTURE_TARGET_2D); cur_tex.mem = guest; cur_tex.L.size = sizeof guest; cur_tex.set_swz = 1; cur_tex.swz = 2 | 2 << 3 | 2 << 6 | 1 << 9;
-    assert(bind(RK_TBUF, 38, 0) && nred == 1 && swz_vk == VK_FORMAT_B8G8R8A8_UNORM && last_bview.format == VK_FORMAT_R8G8B8A8_UNORM && bgra->tb2d);
+    assert(bind(RK_TBUF, 38, 0) && !nred && swz_vk == VK_FORMAT_B8G8R8A8_UNORM && last_bview.format == VK_FORMAT_R8G8B8A8_UNORM && bgra->tb2d);
     swz_refuse = 1; vkimg_t *rf = image(0x25, 4, 4, VK_IMAGE_VIEW_TYPE_2D); use(rf, NVN_TEXTURE_TARGET_2D); cur_tex.mem = guest; cur_tex.L.size = sizeof guest; cur_tex.set_swz = 1; cur_tex.swz = BGR1; sc0 = swz_calls;
-    assert(!bind(RK_TBUF, 39, 0) && nred == 2 && rf->tb2d_no == 4 && strstr(last_log(), "(no row copy of it: its storage was refused by the deswizzle)") && swz_calls == sc0 + 1);
+    assert(!bind(RK_TBUF, 39, 0) && nred == 1 && rf->tb2d_no == 4 && strstr(last_log(), "(no row copy of it: its storage was refused by the deswizzle) (read as nvn format 0x25, its channels selected BGR1)") && swz_calls == sc0 + 1);
     use(rf, NVN_TEXTURE_TARGET_2D); cur_tex.mem = guest; cur_tex.set_swz = 1; cur_tex.swz = BGR1; assert(!bind(RK_TBUF, 39, 0) && swz_calls == sc0 + 1); swz_refuse = 0;   // (refused once)
     //     one image read with and without a mapping in one upload command buffer: the copy holds the last fill for both, a [RED] line once; zeros over it again at each change of kind
     vkimg_t *two = image(0x25, 4, 4, VK_IMAGE_VIEW_TYPE_2D); use(two, NVN_TEXTURE_TARGET_2D); cur_tex.mem = guest; cur_tex.L.size = sizeof guest; submission();
-    VkBufferView tv = bind(RK_TBUF, 3, 0); assert(tv && ops_since(0, 'C') == 1 && nred == 2);   // (no mapping: the GPU copy)
-    int e0 = nev; cur_tex.set_swz = 1; cur_tex.swz = BGR1; assert(bind(RK_TBUF, 3, 0) == tv && nred == 3 && strstr(last_log(), "is read as a texel buffer with two channel mappings (or with and without one) in one upload command buffer"));
+    VkBufferView tv = bind(RK_TBUF, 3, 0); assert(tv && ops_since(0, 'C') == 1 && nred == 1);   // (no mapping: the GPU copy)
+    int e0 = nev; cur_tex.set_swz = 1; cur_tex.swz = BGR1; assert(bind(RK_TBUF, 3, 0) == tv && nred == 2 && strstr(last_log(), "is read as a texel buffer with two channel mappings (or with and without one) in one upload command buffer"));
     assert(nev == e0 + 4 && ev[e0].op == 'B' && ev[e0 + 1].op == 'F' && ev[e0 + 2].op == 'B' && ev[e0 + 3].op == 'K');
-    submission(); use(two, NVN_TEXTURE_TARGET_2D); cur_tex.mem = guest; assert(bind(RK_TBUF, 3, 0) == tv && nred == 3 && nev == 4 && ev[1].op == 'F' && ev[3].op == 'C');   // (another upload buffer: no line)
-    submission(); cur_tex.set_swz = 1; cur_tex.swz = 4 | 3 << 3 | 2 << 6 | 0 << 9; assert(bind(RK_TBUF, 3, 0) == tv && nred == 3 && ops_since(0, 'K') == 1 && swz_sw[3] == VK_COMPONENT_SWIZZLE_ZERO);   // (another mapping: read again)
+    submission(); use(two, NVN_TEXTURE_TARGET_2D); cur_tex.mem = guest; assert(bind(RK_TBUF, 3, 0) == tv && nred == 2 && nev == 4 && ev[1].op == 'F' && ev[3].op == 'C');   // (another upload buffer: no line)
+    submission(); cur_tex.set_swz = 1; cur_tex.swz = 4 | 3 << 3 | 2 << 6 | 0 << 9; assert(bind(RK_TBUF, 3, 0) == tv && nred == 2 && ops_since(0, 'K') == 1 && swz_sw[3] == VK_COMPONENT_SWIZZLE_ZERO);   // (another mapping: read again)
     //     a view of a wider texel than its copy was made for (an R8 row of 8192 texels, then the same mapped into RGBA8): the copy is made again, larger (the old one through the
     //     deferred frees)
     vkimg_t *r8w = image(0x01, 8192, 1, VK_IMAGE_VIEW_TYPE_2D); use(r8w, NVN_TEXTURE_TARGET_2D); submission(); assert(bind(RK_TBUF, 3, 0) && r8w->tb2d->size == 12288 && last_bview.range == 12288);
@@ -398,7 +407,7 @@ int main(void) {
     use(r8w, NVN_TEXTURE_TARGET_2D); cur_tex.mem = guest; cur_tex.L.size = sizeof guest; cur_tex.set_swz = 1; cur_tex.swz = 2 | 2 << 3 | 2 << 6 | 2 << 9;
     assert(bind(RK_TBUF, 3, 0) && r8w->tb2d->size == 36864 && last_bview.range == 36864 && last_bview.format == VK_FORMAT_R8G8B8A8_UNORM && nfreed_buf == fb + 1 && freed_buf[fb] == oldb && kopy_r.size == 32768);
     assert(r8w->cp_bytes == 36864);   // (the old copy's memory out of its image's count, the new one's in)
-    vkimg_t *rest[] = {u8, s8, u32, rv, line, wide, big, bc, x8, srgb, sten, arr, ms, msi, vol, lay, sw, nob, late, ub, st, off, none, v3, cube, carr, a1,
+    vkimg_t *rest[] = {u8, s8, u32, rv, line, wide, big, bc, x8, srgb, pk, sten, arr, ms, msi, vol, lay, sw, nob, late, ub, st, off, none, v3, cube, carr, a1,
                        d32, d16, d24, x24, f24, d24b, ds, sz, r8, x8b, r32, nomem, bg, bgra, rf, two, r8w};
     assert(nfreed_sub == nfreed_buf && !nalloc);   // (every copy so far in a block's slot, each given back with its buffer)
     drop_all(rest, (int)(sizeof rest / sizeof *rest)); assert(g_tb2d_live == 0 && g_tb2d_mem == 0 && !g_tb2d_head);
@@ -461,6 +470,14 @@ int main(void) {
     assert(bind(RK_TBUF, 3, 0) && last_bview.format == VK_FORMAT_R32G32B32A32_SFLOAT && sw_nc == 1 && sw_cb == 4 && sw_one == 0x3f800000u && sw_codes == (0u | 0u << 4 | 0u << 8 | 5u << 12) && kopy_r.size == 256);
     vkimg_t *gb = image(0x9A, 4, 4, VK_IMAGE_VIEW_TYPE_2D); gb->gpu_w = 1; use(gb, NVN_TEXTURE_TARGET_2D); cur_tex.set_swz = 1; cur_tex.swz = 2 | 2 << 3 | 2 << 6 | 1 << 9;
     assert(bind(RK_TBUF, 3, 0) && last_bview.format == VK_FORMAT_R8G8B8A8_UNORM && sw_codes == (2u | 2u << 4 | 2u << 8 | 5u << 12));   // (R where BGRA8 keeps it: the third byte)
+    //     an sRGB view of an RGBA8 texture the GPU draws (RotK8 Remake's slots 0 and 2, most likely): linear halves through the sRGB table, an RGBA16F view, the row's 8 bytes a texel;
+    //     BGRA8 sRGB the same with B, G, R where it keeps them
+    vkimg_t *gq = image(0x25, 2048, 1024, VK_IMAGE_VIEW_TYPE_2D); gq->gpu_w = 1; use(gq, NVN_TEXTURE_TARGET_2D); has_view = 1; memset(&cur_view, 0, sizeof cur_view); cur_view.set_format = 1; cur_view.format = 0x38;
+    assert(bind(RK_TBUF, 0, 0) && !nred && sw_srgb == 1 && sw_n == 2048 && sw_nc == 4 && sw_cb == 1 && sw_one == 0x3c00 && sw_codes == (0u | 1u << 4 | 2u << 8 | 3u << 12) && g_num == 0);
+    assert(last_bview.format == VK_FORMAT_R16G16B16A16_SFLOAT && kopy_r.size == 2048u * 8 && gq->tb2d->size == 20480 && last_bview.range == 20480);
+    assert(logged("(nvn format 0x25 target 1 2048x1024, its channels selected RGBA) as a texel buffer: it reads its row 0 of level 0 copied from its image and mapped on the GPU with the mapping applied (2048 texels, then zeros; vk format 97; refreshed while the GPU writes it)", NULL));
+    vkimg_t *gq2 = image(0x9A, 4, 4, VK_IMAGE_VIEW_TYPE_2D); gq2->gpu_w = 1; use(gq2, NVN_TEXTURE_TARGET_2D); has_view = 1; cur_view.set_format = 1; cur_view.format = 0x9C; cur_tex.set_swz = 1; cur_tex.swz = BGR1;
+    assert(bind(RK_TBUF, 2, 0) && sw_srgb == 1 && sw_codes == (0u | 1u << 4 | 2u << 8 | 5u << 12) && last_bview.format == VK_FORMAT_R16G16B16A16_SFLOAT); has_view = 0;   // (B at byte 0: code 0)
     vkimg_t *g3 = image(0x25, 2, 2, VK_IMAGE_VIEW_TYPE_3D); g3->gpu_w = 1; use(g3, NVN_TEXTURE_TARGET_3D); cur_tex.set_swz = 1; cur_tex.swz = BGR1;
     assert(bind(RK_TBUF, 2, 0) && g3->tb2d && sw_img == g3->img && sw_n == 2 && !nred);   // (a 3D one: its slice 0's row, one region at depth 0, as the GPU copy's)
     //     a texture with no content yet (never prepared): zeros, mapped at the next read once it has some
@@ -477,7 +494,7 @@ int main(void) {
     //     an image the GPU writes that cannot be copied from keeps the dummy
     vkimg_t *gc = image(0x25, 8, 8, VK_IMAGE_VIEW_TYPE_2D); gc->gpu_w = 1; gc->usage &= ~VK_IMAGE_USAGE_TRANSFER_SRC_BIT; use(gc, NVN_TEXTURE_TARGET_2D); cur_tex.set_swz = 1; cur_tex.swz = BGR1;
     assert(!bind(RK_TBUF, 42, 0) && nred == 3 && strstr(last_log(), "(no row copy of it: its image cannot be copied from)"));
-    vkimg_t *gl[] = {gs, gu, gh, gf, gb, g3, gz, gr, gp, gc}; drop_all(gl, (int)(sizeof gl / sizeof *gl)); assert(g_tb2d_live == 0 && g_tb2d_mem == 0 && !g_tb2d_head);
+    vkimg_t *gl[] = {gs, gu, gh, gf, gb, gq, gq2, g3, gz, gr, gp, gc}; drop_all(gl, (int)(sizeof gl / sizeof *gl)); assert(g_tb2d_live == 0 && g_tb2d_mem == 0 && !g_tb2d_head);
     puts("row copies of textures for texel buffer bindings (1D, 2D, 3D, arrays, cubes; depth as floats; channel-mapped on the CPU or the GPU; in slots of the image blocks): made, copied, bound, copied again, freed, refused with a reason");
     return 0;
 }

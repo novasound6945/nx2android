@@ -7,8 +7,11 @@ for an array, a cube or a 3D texture).
 The texel buffer rows' pure parts: vk_tex_row_kind (which targets have a row 0), vk_tex_row0_raw (row 0 read straight from block-linear storage, equal to row 0 of a whole deswizzle),
 the channel mapping a texel buffer view cannot apply (vk_swz_plain, vk_swz_texels, vk_tex_swz_row0: R, G, B, A, ZERO, ONE into four-component texels of the format's component
 type) and the depth formats' float views (vk_depth_float_fmt: D16 as R16_UNORM, D32F as R32_SFLOAT, D24 as R32_SFLOAT after the GPU conversion).
-The same mapping on the GPU (shaders/swzrow.comp, its own text compiled as C: GLSL's uint is C's uint32_t): given vk_swz_codes's moves, it writes the bytes vk_swz_texels writes."""
+The same mapping on the GPU (shaders/swzrow.comp, its own text compiled as C: GLSL's uint is C's uint32_t): given vk_swz_codes's moves, it writes the bytes vk_swz_texels writes,
+an 8-bit sRGB row's as linear halves through vk_srgb_halves's table (vkt_to_half: the nearest half). A 3D copy's downscale on the CPU (vk_tex_down_kind, vk_tex_down2's box filter,
+vk_tex_down_level: a level deswizzled, decoded where it holds blocks, halved) against a reference of its own."""
 import ctypes as C
+import math
 import random
 import shutil
 import struct
@@ -49,17 +52,17 @@ def shader_c():
     """shaders/swzrow.comp after its push constants, as C: its buffer w, its push constants p and the invocation ids are globals here, and swzrow_run dispatches it as stage_swz
     does (64 a group, rows of groups past 65,535), one invocation after another (each writes its own words)"""
     src = (DM / 'android/shaders/swzrow.comp').read_text(encoding='utf-8')
-    head = 'layout(push_constant) uniform P { uint n, src, dst, nc, cb, sel, one; } p;\n'
+    head = 'layout(push_constant) uniform P { uint n, src, dst, nc, cb, sel, one, lut; } p;\n'
     assert head in src, 'swzrow.comp push constants (gfx_vk_tex.c swz_pc)'
     return r'''
 typedef uint32_t uint;
 static struct { uint x, y; } gl_GlobalInvocationID, gl_NumWorkGroups;
-static uint *w; static struct { uint n, src, dst, nc, cb, sel, one; } p;
+static uint *w; static struct { uint n, src, dst, nc, cb, sel, one, lut; } p;
 #define main swzrow_main
 ''' + src[src.index(head) + len(head):] + r'''
 #undef main
-void swzrow_run(uint32_t *words, uint32_t n, uint32_t src, uint32_t dst, uint32_t nc, uint32_t cb, uint32_t sel, uint32_t one) {
-    w = words; p.n = n; p.src = src; p.dst = dst; p.nc = nc; p.cb = cb; p.sel = sel; p.one = one;
+void swzrow_run(uint32_t *words, uint32_t n, uint32_t src, uint32_t dst, uint32_t nc, uint32_t cb, uint32_t sel, uint32_t one, uint32_t lut) {
+    w = words; p.n = n; p.src = src; p.dst = dst; p.nc = nc; p.cb = cb; p.sel = sel; p.one = one; p.lut = lut;
     uint32_t groups = (n + 63) / 64, gx = groups < 65535 ? groups : 65535, gy = (groups + gx - 1) / gx; gl_NumWorkGroups.x = gx; gl_NumWorkGroups.y = gy;
     for (uint32_t y = 0; y < gy; y++) for (uint32_t x = 0; x < gx * 64; x++) { gl_GlobalInvocationID.x = x; gl_GlobalInvocationID.y = y; swzrow_main(); }
 }
@@ -138,8 +141,17 @@ class SmallTextures(unittest.TestCase):
         L.vk_depth_float_fmt.restype = C.c_int
         L.vk_swz_codes.argtypes = [C.c_int, C.POINTER(C.c_int), C.POINTER(C.c_uint), C.POINTER(C.c_uint), C.POINTER(C.c_uint32), C.POINTER(C.c_uint32)]
         L.vk_swz_codes.restype = C.c_int
-        L.swzrow_run.argtypes = [C.POINTER(C.c_uint32)] + [C.c_uint32] * 7
+        L.swzrow_run.argtypes = [C.POINTER(C.c_uint32)] + [C.c_uint32] * 8
         L.swzrow_run.restype = None
+        L.vk_swz_srgb.argtypes = [C.c_int]; L.vk_swz_srgb.restype = C.c_int
+        L.vkt_to_half.argtypes = [C.c_float]; L.vkt_to_half.restype = C.c_uint16
+        L.vk_srgb_halves.argtypes = [C.POINTER(C.c_uint16)]; L.vk_srgb_halves.restype = None
+        L.vk_tex_down_kind.argtypes = [C.c_int, C.POINTER(C.c_uint), C.POINTER(C.c_uint)]; L.vk_tex_down_kind.restype = C.c_int
+        L.vk_tex_down2.argtypes = [C.c_void_p, C.POINTER(C.c_uint32), C.POINTER(C.c_uint32), C.c_int]; L.vk_tex_down2.restype = C.c_int
+        L.vk_tex_down_level.argtypes = [C.POINTER(Desc), C.c_void_p, C.c_uint64, C.c_uint, C.c_uint, C.c_int, C.c_uint32, C.POINTER(C.c_void_p), C.POINTER(C.c_uint32),
+                                        C.POINTER(C.c_uint32), C.POINTER(C.c_char_p)]
+        L.vk_tex_down_level.restype = C.c_int
+        cls.libc = C.CDLL(None); cls.libc.free.argtypes = [C.c_void_p]
         cls.L = L
 
     @classmethod
@@ -450,7 +462,7 @@ class SmallTextures(unittest.TestCase):
         # BGRA8: its channels where they sit (B, G, R, A in memory), written R, G, B, A in RGBA8
         self.assertEqual(self.mapped(BGRA8, (SR, SG, SB, SA), b'\x01\x02\x03\x04', 1), (b'\x03\x02\x01\x04', RGBA8, 4))
         self.assertEqual(self.mapped(BGRA8, (SB, SB, SR, ONE), b'\x01\x02\x03\x04', 1)[0], b'\x01\x01\x03\xff')
-        for vk in (RGBA8_SRGB, A2B10G10R10, R5G6B5, BC1, D16, D32F):   # (sRGB, packed, compressed and depth formats are not mapped)
+        for vk in (A2B10G10R10, R5G6B5, BC1, D16, D32F):   # (packed, compressed and depth formats are not mapped; sRGB ones into linear halves: test_srgb_rows_are_linear_halves)
             self.assertEqual(self.L.vk_swz_fmt(vk, C.byref(vkf), C.byref(bpt)), 0, vk)
             self.assertEqual(self.L.vk_swz_texels(vk, (C.c_int * 4)(SR, SG, SB, SA), (C.c_uint8 * 16)(), 1, (C.c_uint8 * 64)()), 0, vk)
 
@@ -491,7 +503,7 @@ class SmallTextures(unittest.TestCase):
     def test_swizzled_row0_refusals(self):
         d = self.desc(T_2D, N_RGBA8, 4, 4); mem, lay = self.storage(d, 1)
         sw = (SB, SG, SR, SA)
-        self.assertIn('channels the CPU maps', self.swz_row(d, mem, lay.size, RGBA8_SRGB, 4, sw)[1])
+        self.assertEqual(self.swz_row(d, mem, lay.size, RGBA8_SRGB, 4, sw)[0][1:], (4, RGBA16F, 8))   # (an sRGB view: mapped into linear halves)
         self.assertIn('channels the CPU maps', self.swz_row(d, mem, lay.size, A2B10G10R10, 4, sw)[1])
         self.assertIn('channels the CPU maps', self.swz_row(d, mem, lay.size, RGBA8, 8, sw)[1])   # (not the format's texel size)
         self.assertIn('linear or sparse', self.swz_row(self.desc(T_2D, N_RGBA8, 4, 4, flags=LINEAR), mem, lay.size, RGBA8, 4, sw)[1])
@@ -516,8 +528,9 @@ class SmallTextures(unittest.TestCase):
         self.assertEqual(self.codes(R8, (SR, SG, SB, SA)), (1, 1, 0xff, k(0, 4, 4, 5)))   # (G, B missing: zero; A missing: one)
         self.assertEqual(self.codes(RG16F, (IDN, IDN, IDN, IDN)), (2, 2, 0x3c00, k(0, 1, 4, 5)))
         self.assertEqual(self.codes(R32UI, (ZERO, ONE, SR, SR)), (1, 4, 1, k(4, 5, 0, 0)))
-        for vk in (RGBA8_SRGB, A2B10G10R10, R5G6B5, BC1, D16, D32F):
+        for vk in (A2B10G10R10, R5G6B5, BC1, D16, D32F):
             self.assertIsNone(self.codes(vk, (SR, SG, SB, SA)), vk)
+        self.assertEqual(self.codes(RGBA8_SRGB, (SB, SG, SR, ONE)), (4, 1, 0x3c00, k(2, 1, 0, 5)))   # (its bytes moved as RGBA8's, written as halves: ONE half 1.0)
 
     def test_gpu_mapping_shader_writes_what_the_cpu_writes(self):
         # every format the CPU maps (vk_swz_fmt), mappings of IDENTITY, ZERO, ONE, R, G, B, A: the row as an image copy leaves it (n texels of nc x cb bytes from word 0), mapped by
@@ -526,7 +539,8 @@ class SmallTextures(unittest.TestCase):
         vkf, bpt = C.c_int(), C.c_uint()
         for vk in range(1, 185):
             if self.L.vk_swz_fmt(vk, C.byref(vkf), C.byref(bpt)): mapped.append(vk)
-        self.assertEqual(len(mapped), 37)   # (of 1, 2 and 4 components: 8-bit UNORM, SNORM, UINT and SINT, 16-bit those and float, 32-bit UINT, SINT and float; and BGRA8)
+        self.assertEqual(len(mapped), 39)   # (of 1, 2 and 4 components: 8-bit UNORM, SNORM, UINT and SINT, 16-bit those and float, 32-bit UINT, SINT and float; BGRA8; RGBA8 and BGRA8 sRGB)
+        lut = (C.c_uint16 * 512)(); self.L.vk_srgb_halves(lut)
         sels = (IDN, ZERO, ONE, SR, SG, SB, SA)
         for vk in mapped:
             maps = [(SB, SG, SR, ONE), (SR, SR, SR, SR), (SA, SB, SG, SR), (ZERO, ONE, IDN, IDN)] + [tuple(rng.choice(sels) for _ in range(4)) for _ in range(40)]
@@ -535,18 +549,150 @@ class SmallTextures(unittest.TestCase):
                 src = bytes(rng.randrange(256) for _ in range(n * nc * cb))
                 for sw in maps:
                     with self.subTest(vk=vk, sw=sw, n=n):
-                        nc, cb, one, codes = self.codes(vk, sw)
-                        inb = (n * nc * cb + 15) // 16 * 16; out = n * 4 * cb
-                        words = (C.c_uint32 * ((inb + out) // 4 + 8))(*([0xdeadbeef] * ((inb + out) // 4 + 8)))
+                        nc, cb, one, codes = self.codes(vk, sw); srgb = self.L.vk_swz_srgb(vk)
+                        inb = (n * nc * cb + 15) // 16 * 16; out = n * 4 * (2 if srgb else cb); lt = inb + (out + 15) // 16 * 16   # (as stage_swz lays them out)
+                        nw = (lt + (1024 if srgb else 0)) // 4 + 8
+                        words = (C.c_uint32 * nw)(*([0xdeadbeef] * nw))
                         C.memmove(words, src, len(src))
+                        if srgb: C.memmove(C.byref(words, lt), lut, 1024)
                         before = bytes(words)
-                        self.L.swzrow_run(words, n, 0, inb // 4, nc, cb, codes, one)
+                        self.L.swzrow_run(words, n, 0, inb // 4, nc, cb, codes, one, lt // 4 if srgb else 0)
                         after = bytes(words)
                         want = (C.c_uint8 * out)(); inp = (C.c_uint8 * len(src)).from_buffer_copy(src)
                         self.assertEqual(self.L.vk_swz_texels(vk, (C.c_int * 4)(*sw), inp, n, want), 1)
                         self.assertEqual(after[inb:inb + out], bytes(want))
                         self.assertEqual(after[:inb], before[:inb])                 # (the row it read)
                         self.assertEqual(after[inb + out:], before[inb + out:])     # (past the mapped texels)
+
+    def test_half_conversion_rounds_to_nearest_even(self):
+        rng = random.Random(7)
+        vals = [0.0, -0.0, 1.0, 0.5, 65504.0, 65519.0, 65520.0, 1e9, -1e9, 6.1035156e-05, 6.0e-05, 5.96e-08, 2.98e-08, 1e-10, 0.333333, -2.5, float('inf'), float('-inf')]
+        vals += [rng.uniform(-70000, 70000) for _ in range(500)] + [rng.uniform(-1, 1) * 10 ** rng.uniform(-9, 0) for _ in range(500)]
+        for v in vals:
+            f = struct.unpack('<f', struct.pack('<f', v))[0]   # (its float, as C has it)
+            try: want = struct.unpack('<H', struct.pack('<e', f))[0]
+            except OverflowError: want = 0xfc00 if f < 0 else 0x7c00
+            self.assertEqual(self.L.vkt_to_half(f), want, f)
+        self.assertEqual(self.L.vkt_to_half(float('nan')) & 0x7c00, 0x7c00)
+
+    def test_srgb_rows_are_linear_halves(self):
+        lut = (C.c_uint16 * 512)(); self.L.vk_srgb_halves(lut)
+        for k in range(256):
+            c = k / 255; lin = c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+            self.assertEqual(lut[k], struct.unpack('<H', struct.pack('<e', struct.unpack('<f', struct.pack('<f', lin))[0]))[0], k)
+            self.assertEqual(lut[256 + k], struct.unpack('<H', struct.pack('<e', struct.unpack('<f', struct.pack('<f', c))[0]))[0], k)
+        self.assertEqual((lut[0], lut[255], lut[256], lut[511]), (0, 0x3c00, 0, 0x3c00))
+        RGBA8S, BGRA8S, RGBA16F_ = 43, 50, 97
+        vkf, bpt = C.c_int(), C.c_uint()
+        for vk in (RGBA8S, BGRA8S):
+            self.assertEqual(self.L.vk_swz_fmt(vk, C.byref(vkf), C.byref(bpt)), 1); self.assertEqual((vkf.value, bpt.value), (RGBA16F_, 8)); self.assertEqual(self.L.vk_swz_srgb(vk), 1)
+        self.assertEqual(self.L.vk_swz_srgb(RGBA8), 0)
+        # RGBA8 sRGB under (B, G, R, ONE): R, G, B decoded, the mapping applied after, ONE half 1.0; alpha is not decoded
+        src = bytes((10, 128, 250, 77, 0, 255, 1, 200))
+        got = self.mapped(RGBA8S, (SB, SG, SR, ONE), src, 2)[0]
+        self.assertEqual(struct.unpack('<8H', got), (lut[250], lut[128], lut[10], 0x3c00, lut[1], lut[255], lut[0], 0x3c00))
+        got = self.mapped(RGBA8S, (SA, ZERO, IDN, SR), src, 1)[0]
+        self.assertEqual(struct.unpack('<4H', got), (lut[256 + 77], 0, lut[250], lut[10]))
+        got = self.mapped(BGRA8S, (SR, SG, SB, SA), src[:4], 1)[0]   # (BGRA: R is its third byte)
+        self.assertEqual(struct.unpack('<4H', got), (lut[250], lut[128], lut[10], lut[256 + 77]))
+
+    def test_down_kinds(self):
+        n, cb = C.c_uint(), C.c_uint()
+        RGBA8S, BGRA8S, RG16U, RG32F_, RGBA16U = 43, 50, 77, 103, 91
+        for vk, want in ((R8, (1, 1, 1)), (RG8, (1, 2, 1)), (RGBA8, (1, 4, 1)), (BGRA8, (1, 4, 1)), (RGBA8S, (2, 4, 1)), (BGRA8S, (2, 4, 1)), (R8_SNORM, (3, 1, 1)), (RGBA8_SNORM, (3, 4, 1)),
+                         (R16U, (4, 1, 2)), (RGBA16U, (4, 4, 2)), (R16F, (5, 1, 2)), (RGBA16F, (5, 4, 2)), (R32F, (6, 1, 4)), (RG32F_, (6, 2, 4)), (RGBA32F, (6, 4, 4))):
+            k = self.L.vk_tex_down_kind(vk, C.byref(n), C.byref(cb)); self.assertEqual((k, n.value, cb.value), want, vk)
+        for vk in (RGBA8_UINT, RGBA8_SINT, R32UI, A2B10G10R10, R5G6B5, BC1, D16, D32F, 0):
+            self.assertEqual(self.L.vk_tex_down_kind(vk, C.byref(n), C.byref(cb)), 0, vk)
+
+    @staticmethod
+    def box(px, w, h, n, get, put):
+        """the reference box filter: (x, y) the average of (2x, 2y) .. (2x + 1, 2y + 1), the last column / row repeated (get: texel component -> value; put: list of values -> bytes)"""
+        dw, dh = max(1, w // 2), max(1, h // 2); out = b''
+        for y in range(dh):
+            for x in range(dw):
+                x0 = min(2 * x, w - 1); x1 = min(x0 + 1, w - 1); y0 = min(2 * y, h - 1); y1 = min(y0 + 1, h - 1)
+                out += put([[get(px, (yy * w + xx), c) for (xx, yy) in ((x0, y0), (x1, y0), (x0, y1), (x1, y1))] for c in range(n)])
+        return out, dw, dh
+
+    def down2(self, vk, px, w, h):
+        buf = (C.c_uint8 * len(px)).from_buffer_copy(px); W, H = C.c_uint32(w), C.c_uint32(h)
+        self.assertEqual(self.L.vk_tex_down2(buf, C.byref(W), C.byref(H), vk), 1)
+        n, cb = C.c_uint(), C.c_uint(); self.L.vk_tex_down_kind(vk, C.byref(n), C.byref(cb))
+        return bytes(buf)[:W.value * H.value * n.value * cb.value], W.value, H.value
+
+    def test_box_filter_of_each_kind(self):
+        rng = random.Random(11)
+        def srgb_lin(k): c = k / 255; return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+        def srgb_enc(l): e = l * 12.92 if l <= 0.0031308 else 1.055 * l ** (1 / 2.4) - 0.055; return max(0, min(255, int(math.floor(e * 255 + 0.5))))
+        half = lambda b: struct.unpack('<e', b)[0]
+        RGBA8S = 43
+        kinds = {   # vk: (n, cb, get from bytes, put of the four values of a component)
+            RGBA8: (4, 1, lambda p, i, c: p[4 * i + c], lambda q: bytes((sum(v) + 2) // 4 for v in q)),
+            RGBA8S: (4, 1, lambda p, i, c: p[4 * i + c], lambda q: bytes([srgb_enc(sum(srgb_lin(k) for k in v) / 4) for v in q[:3]] + [(sum(q[3]) + 2) // 4])),
+            RGBA8_SNORM: (4, 1, lambda p, i, c: struct.unpack('b', p[4 * i + c:4 * i + c + 1])[0],
+                          lambda q: struct.pack('4b', *[int((sum(v) + (2 if sum(v) >= 0 else -2)) / 4) for v in q])),
+            R16U: (1, 2, lambda p, i, c: struct.unpack('<H', p[2 * i:2 * i + 2])[0], lambda q: struct.pack('<H', (sum(q[0]) + 2) // 4)),
+            RGBA16F: (4, 2, lambda p, i, c: half(p[8 * i + 2 * c:8 * i + 2 * c + 2]),
+                      lambda q: b''.join(struct.pack('<e', struct.unpack('<f', struct.pack('<f', sum(v)))[0] / 4) for v in q)),
+            R32F: (1, 4, lambda p, i, c: struct.unpack('<f', p[4 * i:4 * i + 4])[0], lambda q: struct.pack('<f', struct.unpack('<f', struct.pack('<f', sum(q[0])))[0] / 4)),
+        }
+        for vk, (n, cb, get, put) in kinds.items():
+            for w, h in ((8, 4), (5, 3), (1, 7), (6, 1), (1, 1)):
+                with self.subTest(vk=vk, w=w, h=h):
+                    if vk == RGBA16F: px = b''.join(struct.pack('<e', rng.uniform(-4, 4)) for _ in range(w * h * 4))
+                    elif vk == R32F: px = b''.join(struct.pack('<f', rng.uniform(-100, 100)) for _ in range(w * h))
+                    else: px = bytes(rng.randrange(256) for _ in range(w * h * n * cb))
+                    got, gw, gh = self.down2(vk, px, w, h)
+                    want, ww, wh = self.box(px, w, h, n, get, put)
+                    self.assertEqual((gw, gh), (ww, wh))
+                    if vk in (RGBA16F, R32F):   # (float sums: the order of the additions is C's, one rounding off at most)
+                        f = '<e' if vk == RGBA16F else '<f'; sz = struct.calcsize(f)
+                        for a, b in zip(struct.iter_unpack(f, got), struct.iter_unpack(f, want)): self.assertAlmostEqual(a[0], b[0], delta=abs(b[0]) * 2e-3 + 1e-6)
+                    else: self.assertEqual(got, want)
+
+    def level(self, d, mem, size, level, vk, steps, layer=0):
+        out = C.c_void_p(); w, h = C.c_uint32(), C.c_uint32(); why = C.c_char_p()
+        r = self.L.vk_tex_down_level(C.byref(d), mem, size, level, layer, vk, steps, C.byref(out), C.byref(w), C.byref(h), C.byref(why))
+        if not r: return None, why.value.decode()
+        n, cb = C.c_uint(), C.c_uint(); self.L.vk_tex_down_kind(vk, C.byref(n), C.byref(cb))
+        data = C.string_at(out, w.value * h.value * n.value * cb.value); self.libc.free(out)
+        return (data, w.value, h.value), None
+
+    def test_down_level_deswizzles_decodes_and_halves(self):
+        # an RGBA8 texture's level 0 and level 1, and an array's layer 1: deswizzled from random block-linear storage, then halved; equal to a whole deswizzle of that level halved
+        for (w, h, levels, layer, target, depth) in ((64, 32, 1, 0, T_2D, 1), (37, 21, 2, 0, T_2D, 1), (16, 16, 1, 1, T_2D_ARRAY, 2)):
+            d = Desc(target, N_RGBA8, 0, 0, w, h, depth, levels, 0, 0); mem, lay = self.random_storage(d, w * 7 + h); self._mem = mem
+            for lv in range(levels):
+                lw, lh = max(1, w >> lv), max(1, h >> lv)
+                truth = (C.c_uint8 * (lw * lh * 4))(); self.assertEqual(self.L.nvn_deswizzle(C.byref(d), lv, layer, mem, truth, lw * 4), 0)
+                ref = bytes(truth)
+                for steps in (0, 1, 2):
+                    with self.subTest(w=w, h=h, lv=lv, layer=layer, steps=steps):
+                        got, why = self.level(d, mem, lay.size, lv, RGBA8, steps, layer); self.assertIsNone(why)
+                        r, rw, rh = ref, lw, lh
+                        for _ in range(steps): r, rw, rh = self.down2(RGBA8, r, rw, rh)
+                        self.assertEqual(got, (r, rw, rh))
+        # a BC1 texture (and its sRGB twin, the same blocks: RGBA8 sRGB texels) decoded whole, then halved
+        for nvn, vk in ((N_BC1_RGBA, RGBA8), (N_BC1_SRGB, RGBA8_SRGB), (N_BC7, RGBA8)):
+            d = self.desc(T_2D, nvn, 32, 16); mem, lay = self.random_storage(d, nvn); self._mem = mem
+            pitch = 8 * 8 if nvn != N_BC7 else 16 * 8
+            blocks = (C.c_uint8 * (pitch * 4))(); self.assertEqual(self.L.nvn_deswizzle(C.byref(d), 0, 0, mem, blocks, pitch), 0)
+            full = self.full_decode(0x41 if nvn == N_BC1_SRGB else nvn, 32, 16, bytes(blocks), pitch, 4, 4)   # (BC1 RGB sRGB: BC1 RGB's blocks)
+            with self.subTest(nvn=hex(nvn)):
+                got, why = self.level(d, mem, lay.size, 0, vk, 1); self.assertIsNone(why)
+                self.assertEqual(got, self.down2(vk, full, 32, 16))
+        # an R16F texture halved as halves
+        d = self.desc(T_2D, N_R16F, 8, 8); mem, lay = self.random_storage(d, 3)
+        got, why = self.level(d, mem, lay.size, 0, R16F, 1); self.assertIsNone(why); self.assertEqual((got[1], got[2]), (4, 4))
+        # what it refuses: a format with no box filter, no storage, linear storage, a storage smaller than its layout, texels of another size, a 3D texture
+        d = self.desc(T_2D, N_RGBA8, 16, 16); mem, lay = self.random_storage(d, 5)
+        self.assertIn('box filter', self.level(d, mem, lay.size, 0, RGBA8_UINT, 1)[1])
+        self.assertIn('no storage', self.level(d, None, lay.size, 0, RGBA8, 1)[1])
+        self.assertIn('linear or sparse', self.level(self.desc(T_2D, N_RGBA8, 16, 16, flags=LINEAR), mem, lay.size, 0, RGBA8, 1)[1])
+        self.assertIn('smaller', self.level(d, mem, lay.size - 1, 0, RGBA8, 1)[1])
+        self.assertIn('size', self.level(d, mem, lay.size, 0, R8, 1)[1])
+        self.assertIn('3D', self.level(self.desc(T_3D, N_RGBA8, 16, 16, 2), mem, lay.size * 2, 0, RGBA8, 1)[1])
 
     def test_depth_formats_read_as_floats(self):
         view, b, conv = C.c_int(), C.c_uint(), C.c_int()

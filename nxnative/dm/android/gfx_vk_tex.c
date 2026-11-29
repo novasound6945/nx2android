@@ -433,8 +433,12 @@ int vk_tex_row_kind(const nvn_texdesc *d) {
 }
 // The formats whose channels the CPU maps (vk_swz_texels): every channel of one size, in R, G, B, A order (bgr: B, G, R, A in memory). n: their components, cb: a component's bytes,
 // one: ONE's bits, out: the four-component format of the same component type, R, G, B, A, a mapped row is written in (a component the mapping takes from G, B or A of a format that
-// lacks it reads 0, 0, 1, as Vulkan fills a format's missing components). Packed formats and sRGB (no device has sRGB texel buffers) are not mapped
-typedef struct { VkFormat vk, out; uint8_t n, cb; uint32_t one; uint8_t bgr; } swz_fmt;
+// lacks it reads 0, 0, 1, as Vulkan fills a format's missing components). Packed formats are not mapped. srgb: an 8-bit sRGB format, which no device has a texel buffer of; its
+// row is written as the sampler reads it, linear values, in R16G16B16A16_SFLOAT (R, G and B decoded from sRGB, A as UNORM; vk_srgb_halves). Romance of the Three Kingdoms 8 Remake's
+// d07ed992f95ff00f fetches slots 0 and 2 as texel buffers over a 2048x1024 RGBA8 texture (nvn 0x25) that a view of another format of its texel size reads with a mapping: of those, the
+// sRGB views (0x37, 0x38 over RGBA8; 0x9b, 0x9c over BGRA8) and the packed ones (0x3d to 0x40) were not in this table ([RED] "not one whose channels the CPU maps", build 1.0.1-20,
+// which did not name the view's format: tbuf_desc_for's line now does), and an sRGB view is by far the more common of the two
+typedef struct { VkFormat vk, out; uint8_t n, cb; uint32_t one; uint8_t bgr, srgb; } swz_fmt;
 static const swz_fmt SWZ_FMTS[] = {
     {VK_FORMAT_R8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, 1, 1, 0xff}, {VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, 2, 1, 0xff}, {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, 4, 1, 0xff},
     {VK_FORMAT_R8_SNORM, VK_FORMAT_R8G8B8A8_SNORM, 1, 1, 0x7f}, {VK_FORMAT_R8G8_SNORM, VK_FORMAT_R8G8B8A8_SNORM, 2, 1, 0x7f}, {VK_FORMAT_R8G8B8A8_SNORM, VK_FORMAT_R8G8B8A8_SNORM, 4, 1, 0x7f},
@@ -449,10 +453,33 @@ static const swz_fmt SWZ_FMTS[] = {
     {VK_FORMAT_R32_SINT, VK_FORMAT_R32G32B32A32_SINT, 1, 4, 1}, {VK_FORMAT_R32G32_SINT, VK_FORMAT_R32G32B32A32_SINT, 2, 4, 1}, {VK_FORMAT_R32G32B32A32_SINT, VK_FORMAT_R32G32B32A32_SINT, 4, 4, 1},
     {VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT, 1, 4, 0x3f800000u}, {VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT, 2, 4, 0x3f800000u}, {VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT, 4, 4, 0x3f800000u},
     {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, 4, 1, 0xff, 1},
+    {VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R16G16B16A16_SFLOAT, 4, 1, 0x3c00, 0, 1}, {VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_R16G16B16A16_SFLOAT, 4, 1, 0x3c00, 1, 1},   // (one: half 1.0)
 };
 static const swz_fmt *swz_fmt_of(VkFormat vk) { for (size_t i = 0; i < sizeof SWZ_FMTS / sizeof *SWZ_FMTS; i++) if (SWZ_FMTS[i].vk == vk) return &SWZ_FMTS[i]; return NULL; }
 // The four-component format a mapped row of format vk is written in, and its texel's bytes; 0 where the CPU maps no channels of vk
-int vk_swz_fmt(VkFormat vk, VkFormat *out, unsigned *bpt) { const swz_fmt *s = swz_fmt_of(vk); if (!s) return 0; *out = s->out; *bpt = 4u * s->cb; return 1; }
+int vk_swz_fmt(VkFormat vk, VkFormat *out, unsigned *bpt) { const swz_fmt *s = swz_fmt_of(vk); if (!s) return 0; *out = s->out; *bpt = s->srgb ? 8u : 4u * s->cb; return 1; }
+// Whether a mapped row of format vk is written as linear values (an 8-bit sRGB format: halves through vk_srgb_halves), so even its plain mapping needs the mapping's row
+int vk_swz_srgb(VkFormat vk) { const swz_fmt *s = swz_fmt_of(vk); return s && s->srgb; }
+// The nearest half of a float (ties to even, as a GPU's conversion rounds; overflow to infinity, NaN kept a NaN)
+uint16_t vkt_to_half(float f) {
+    uint32_t x; memcpy(&x, &f, 4); uint16_t sign = (uint16_t)(x >> 16 & 0x8000); float a = fabsf(f);
+    if (a != a) return sign | 0x7e00;
+    if (a >= 65520.0f) return sign | 0x7c00;
+    if (a < 6.103515625e-05f) return sign | (uint16_t)nearbyintf(a * 16777216.0f);   // (below 2^-14: subnormal, in units of 2^-24; 1024 is the least normal)
+    int e; float m = frexpf(a, &e);   // a = m 2^e, m in [0.5, 1)
+    uint32_t q = (uint32_t)nearbyintf(m * 2048.0f);   // (1024 to 2048: the implicit bit and 10 bits)
+    if (q == 2048) { q = 1024; e++; }
+    return sign | (uint16_t)((uint32_t)(e + 14) << 10 | (q - 1024));
+}
+// The linear values of an 8-bit component as halves: lut[k] the sRGB value k decoded (IEC 61966-2-1: k / 255 / 12.92 up to 0.04045, else ((k / 255 + 0.055) / 1.055)^2.4), lut[256 + k]
+// k / 255 (an sRGB format's alpha, which is not encoded). The CPU maps sRGB rows by them (vk_swz_texels) and the GPU by the same table (stage_swz puts it beside the row for
+// shaders/swzrow.comp), so both write the same bits
+void vk_srgb_halves(uint16_t lut[512]) {
+    for (int k = 0; k < 256; k++) {
+        double c = k / 255.0, l = c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
+        lut[k] = vkt_to_half((float)l); lut[256 + k] = vkt_to_half((float)c);
+    }
+}
 // A format's components, as a read of it fills the others (4 where this table does not know it: every channel then counts)
 int vk_swz_comps(VkFormat vk) { const swz_fmt *s = swz_fmt_of(vk); return s ? s->n : 4; }
 // Whether a channel mapping (VK_COMPONENT_SWIZZLE_* values: IDENTITY 0 the component itself, ZERO 1, ONE 2, R 3 .. A 6) moves nothing in a format of n components, once a read fills
@@ -479,17 +506,20 @@ int vk_swz_codes(VkFormat vk, const int sw[4], unsigned *nc, unsigned *cb, uint3
     *nc = s->n; *cb = s->cb; *one = s->one; *codes = k4;
     return 1;
 }
-// n texels of format vk (src, packed) with the mapping sw applied (vk_swz_codes), into four-component texels of vk_swz_fmt's format (dst, packed). 0: vk is not mapped
+// n texels of format vk (src, packed) with the mapping sw applied (vk_swz_codes), into four-component texels of vk_swz_fmt's format (dst, packed): its components' bits moved, or an
+// sRGB format's bytes as linear halves (vk_srgb_halves: R, G and B, the first three in memory, decoded; A as UNORM; ONE half 1.0). 0: vk is not mapped
 int vk_swz_texels(VkFormat vk, const int sw[4], const uint8_t *src, uint32_t n, uint8_t *dst) {
     unsigned nc, cb; uint32_t one, codes;
     if (!vk_swz_codes(vk, sw, &nc, &cb, &one, &codes)) return 0;
-    unsigned ib = nc * cb, ob = 4 * cb;
+    int srgb = vk_swz_srgb(vk); uint16_t lut[512]; if (srgb) vk_srgb_halves(lut);
+    unsigned ib = nc * cb, ocb = srgb ? 2 : cb, ob = 4 * ocb;
     for (uint32_t i = 0; i < n; i++) {
         const uint8_t *in = src + (size_t)i * ib; uint8_t *out = dst + (size_t)i * ob;
         for (int c = 0; c < 4; c++) {
             unsigned code = codes >> (4 * c) & 15; uint32_t v = code == 5 ? one : 0;
-            if (code < 4) memcpy(out + c * cb, in + code * cb, cb);
-            else memcpy(out + c * cb, &v, cb);   // (the low bytes: little-endian)
+            if (code < 4 && srgb) { uint16_t hv = lut[(code < 3 ? 0 : 256) + in[code]]; memcpy(out + c * 2, &hv, 2); }
+            else if (code < 4) memcpy(out + c * cb, in + code * cb, cb);
+            else memcpy(out + c * ocb, &v, ocb);   // (the low bytes: little-endian)
         }
     }
     return 1;
@@ -505,7 +535,85 @@ int vk_depth_float_fmt(VkFormat host, VkFormat *view, unsigned *bytes, int *conv
     default: return 0;
     }
 }
+// The box filter a 3D copy's downscale on the CPU takes for format vk (as3d_new, vk_tex_down2): 1 8-bit UNORM, 2 8-bit sRGB (R, G, B averaged as linear values, A as UNORM),
+// 3 8-bit SNORM, 4 16-bit UNORM, 5 16-bit float, 6 32-bit float; *n components of *cb bytes. 0: none (integer formats, which have no average a sampler reads, packed, depth, ...)
+int vk_tex_down_kind(VkFormat vk, unsigned *n, unsigned *cb) {
+    switch (vk) {
+    case VK_FORMAT_R8_UNORM: *n = 1; *cb = 1; return 1; case VK_FORMAT_R8G8_UNORM: *n = 2; *cb = 1; return 1;
+    case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_B8G8R8A8_UNORM: *n = 4; *cb = 1; return 1;
+    case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_B8G8R8A8_SRGB: *n = 4; *cb = 1; return 2;
+    case VK_FORMAT_R8_SNORM: *n = 1; *cb = 1; return 3; case VK_FORMAT_R8G8_SNORM: *n = 2; *cb = 1; return 3; case VK_FORMAT_R8G8B8A8_SNORM: *n = 4; *cb = 1; return 3;
+    case VK_FORMAT_R16_UNORM: *n = 1; *cb = 2; return 4; case VK_FORMAT_R16G16_UNORM: *n = 2; *cb = 2; return 4; case VK_FORMAT_R16G16B16A16_UNORM: *n = 4; *cb = 2; return 4;
+    case VK_FORMAT_R16_SFLOAT: *n = 1; *cb = 2; return 5; case VK_FORMAT_R16G16_SFLOAT: *n = 2; *cb = 2; return 5; case VK_FORMAT_R16G16B16A16_SFLOAT: *n = 4; *cb = 2; return 5;
+    case VK_FORMAT_R32_SFLOAT: *n = 1; *cb = 4; return 6; case VK_FORMAT_R32G32_SFLOAT: *n = 2; *cb = 4; return 6; case VK_FORMAT_R32G32B32A32_SFLOAT: *n = 4; *cb = 4; return 6;
+    default: return 0;
+    }
+}
 // -- end of the texel buffer row kinds and formats --
+// w x h texels of format vk (vk_tex_down_kind's) halved in place, a box filter: texel (x, y) the average of (2x, 2y) to (2x + 1, 2y + 1), the last column or row repeated where the
+// size is odd (a size of 1 stays 1); *w and *h become the new size. An sRGB format's R, G and B are averaged as linear values and encoded again, as a mip chain of it is made.
+// 0: vk has no box filter here
+int vk_tex_down2(uint8_t *p, uint32_t *w, uint32_t *h, VkFormat vk) {
+    unsigned n, cb; int kind = vk_tex_down_kind(vk, &n, &cb); if (!kind) return 0;
+    uint32_t sw = *w, sh = *h, dw = sw > 1 ? sw / 2 : 1, dh = sh > 1 ? sh / 2 : 1; size_t tb = (size_t)n * cb;
+    double lin[256];   // (sRGB to linear: a call's own table)
+    if (kind == 2) for (int k = 0; k < 256; k++) { double c = k / 255.0; lin[k] = c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4); }
+    for (uint32_t y = 0; y < dh; y++) for (uint32_t x = 0; x < dw; x++) {   // (in place: each texel written is before every one read after it)
+        uint32_t x0 = 2 * x < sw ? 2 * x : sw - 1, x1 = x0 + 1 < sw ? x0 + 1 : x0, y0 = 2 * y < sh ? 2 * y : sh - 1, y1 = y0 + 1 < sh ? y0 + 1 : y0;
+        const uint8_t *q[4] = {p + ((size_t)y0 * sw + x0) * tb, p + ((size_t)y0 * sw + x1) * tb, p + ((size_t)y1 * sw + x0) * tb, p + ((size_t)y1 * sw + x1) * tb};
+        uint8_t out[16];
+        for (unsigned c = 0; c < n; c++) {
+            size_t o = (size_t)c * cb;
+            if (kind == 1 || (kind == 2 && c == 3)) out[o] = (uint8_t)((q[0][o] + q[1][o] + q[2][o] + q[3][o] + 2) / 4);
+            else if (kind == 2) { double l = (lin[q[0][o]] + lin[q[1][o]] + lin[q[2][o]] + lin[q[3][o]]) / 4, e = l <= 0.0031308 ? l * 12.92 : 1.055 * pow(l, 1 / 2.4) - 0.055;
+                                  long v = lround(e * 255); out[o] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v); }
+            else if (kind == 3) { int sum = (int8_t)q[0][o] + (int8_t)q[1][o] + (int8_t)q[2][o] + (int8_t)q[3][o]; out[o] = (uint8_t)(int8_t)((sum >= 0 ? sum + 2 : sum - 2) / 4); }
+            else if (kind == 4) { uint16_t a[4]; for (int k = 0; k < 4; k++) memcpy(&a[k], q[k] + o, 2); uint16_t v = (uint16_t)((a[0] + a[1] + a[2] + a[3] + 2u) / 4); memcpy(out + o, &v, 2); }
+            else if (kind == 5) { float sum = 0; for (int k = 0; k < 4; k++) { uint16_t hv; memcpy(&hv, q[k] + o, 2); sum += vkt_half(hv); } uint16_t v = vkt_to_half(sum / 4); memcpy(out + o, &v, 2); }
+            else { float sum = 0; for (int k = 0; k < 4; k++) { float f; memcpy(&f, q[k] + o, 4); sum += f; } sum /= 4; memcpy(out + o, &sum, 4); }
+        }
+        memcpy(p + ((size_t)y * dw + x) * tb, out, tb);
+    }
+    *w = dw; *h = dh;
+    return 1;
+}
+// Level level of layer layer of a texture (d: its description, the image's format; mem, size: its guest storage, block-linear) read on the CPU into w x h texels of vk, halved steps
+// times (vk_tex_down2): an uncompressed one deswizzled in its own format (its texel size vk's), a block-compressed one deswizzled as blocks and decoded (nvn_bc_decode: vk the decoded
+// format, bc_target's: RGBA8, sRGB for the sRGB BC formats, R8 / RG8, RGBA16F). The texels in *out (malloc'd, the caller's to free), *w x *h of them. At most DOWN_MAX bytes of texels
+// at the level read. 1: read; else why. A 3D copy of a texture no level of which the device's 3D images hold within the cap is made so (as3d_down_fill)
+enum { DOWN_MAX = 64 << 20 };
+int vk_tex_down_level(const nvn_texdesc *d, const void *mem, uint64_t size, unsigned level, unsigned layer, VkFormat vk, uint32_t steps, uint8_t **out, uint32_t *ow, uint32_t *oh, const char **why) {
+    const char *wy = NULL; if (!why) why = &wy;
+    unsigned n, cb; *out = NULL;
+    if (!vk_tex_down_kind(vk, &n, &cb)) { *why = "its format has no box filter here"; return 0; }
+    if (!mem) { *why = "no storage"; return 0; }
+    if (d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_SPARSE)) { *why = "its storage is linear or sparse"; return 0; }
+    if (d->samples > 1 || d->target == 2 || d->target == 10) { *why = "multisampled, a 3D texture or a buffer"; return 0; }
+    nvn_texlayout L; nvn_tex_layout(d, &L);
+    if (L.size > size) { *why = "its storage is smaller than its layout"; return 0; }
+    uint32_t w = d->width >> level ? d->width >> level : 1, h = d->target == 0 || d->target == 3 ? 1 : (d->height >> level ? d->height >> level : 1);
+    size_t tb = (size_t)n * cb;
+    if ((uint64_t)w * h * tb > DOWN_MAX) { *why = "its level is over 64 MB of texels"; return 0; }
+    uint8_t *px = malloc((size_t)w * h * tb); if (!px) { *why = "out of memory"; return 0; }
+    unsigned blk = nvn_bc_block_size(d->format);
+    int ok = 1;
+    if (blk) {
+        static const struct { int fmt, as; } unorm[] = {{0x45, 0x41}, {0x46, 0x42}, {0x47, 0x43}, {0x48, 0x44}, {0x4e, 0x4d}};   // (an sRGB format's blocks decode to the same bytes)
+        int df = d->format; for (size_t i = 0; i < sizeof unorm / sizeof *unorm; i++) if (unorm[i].fmt == df) df = unorm[i].as;
+        size_t pitch = (size_t)((w + 3) / 4) * blk, bytes = pitch * ((h + 3) / 4);
+        uint8_t *blocks = malloc(bytes);
+        if (!blocks) { ok = 0; *why = "out of memory"; }
+        else if (nvn_bc_pixel_size(df) != tb) { ok = 0; *why = "its decoded texels are not of the copy's format"; }
+        else if (nvn_deswizzle(d, level, layer, mem, blocks, pitch)) { ok = 0; *why = "its storage was refused by the deswizzle"; }
+        else if (nvn_bc_decode(df, w, h, 1, blocks, bytes, pitch, bytes, px, (size_t)w * h * tb, (size_t)w * tb, (size_t)w * h * tb)) { ok = 0; *why = "the decoder refused its blocks"; }
+        free(blocks);
+    } else if (L.bpb != tb) { ok = 0; *why = "its texels are not of the copy's format's size"; }
+    else if (nvn_deswizzle(d, level, layer, mem, px, (size_t)w * tb)) { ok = 0; *why = "its storage was refused by the deswizzle"; }
+    for (uint32_t i = 0; ok && i < steps; i++) vk_tex_down2(px, &w, &h, vk);
+    if (!ok) { free(px); return 0; }
+    *out = px; *ow = w; *oh = h;
+    return 1;
+}
 // What a block-compressed texture's row 0 of level 0 decodes into for a texel buffer (vk_tbuf_view_2d): the decoder's formats (nvn_bc_decode: R8 / RG8 for BC4 / BC5, RGBA8 for the
 // colour ones, RGBA16F for BC6H). The sRGB BC formats have no texel buffer format (the sRGB conversion is the image view's), ASTC is not decoded here. 1: the texture can; else why
 int vk_tex_bc_row_check(const nvn_texdesc *d, VkFormat *vkf, unsigned *bpt, const char **why) {
@@ -574,7 +682,7 @@ int vk_tex_swz_row0(const nvn_texdesc *d, const void *mem, uint64_t size, VkForm
     if (!s || bpb != (unsigned)s->n * s->cb) { *why = "its format is not one whose channels the CPU maps (of one size, in R, G, B, A order)"; return 0; }
     if (!vk_tex_row_kind(d)) { *why = "multisampled, or of a target with no row 0 to read"; return 0; }
     if (!mem || !row) { *why = "no storage"; return 0; }
-    *vkf = s->out; *bpt = 4u * s->cb;
+    *vkf = s->out; *bpt = s->srgb ? 8u : 4u * s->cb;
     uint64_t width = d->width ? d->width : 1, n = width < cap / *bpt ? width : cap / *bpt;
     if (!n) { *why = "its row does not fit"; return 0; }
     uint8_t *raw = malloc((size_t)n * bpb); if (!raw) { *why = "out of memory"; return 0; }
@@ -1271,9 +1379,11 @@ static VkBuffer stage_image(VkCommandBuffer cb, const vkimg_t *im, const VkBuffe
 // four-component texels after the row, which the caller copies out. The moves are vk_swz_codes's, the table vk_swz_texels maps a row by on the CPU, so both paths write the
 // same bytes for every format it maps (8, 16 and 32-bit UNORM, SNORM, float and integer components, BGRA8): bits are moved, not read as values and written back (a sampled view
 // with the mapping would read an SNORM -128 as -1.0 and write -127, and would need a shader for each view type, 1D, 2D or 3D, and each of float, uint and sint). The passes'
-// descriptor set layout, a pipeline and push constants of its own; its barriers as stage_image's conversion (transfer write, compute read and write, transfer read)
+// descriptor set layout, a pipeline and push constants of its own; its barriers as stage_image's conversion (transfer write, compute read and write, transfer read). An 8-bit sRGB
+// row is written as linear halves through the CPU's table (vk_srgb_halves), recorded into the buffer after the mapped texels (vkCmdUpdateBuffer, 1 KB), so the GPU rounds nothing
+// itself and its bits are the CPU path's
 #include "swzrow_comp.spv.h"
-typedef struct { uint32_t n, src, dst, nc, cb, sel, one; } swz_pc;   // swzrow.comp's push constants, in its order
+typedef struct { uint32_t n, src, dst, nc, cb, sel, one, lut; } swz_pc;   // swzrow.comp's push constants, in its order
 static struct { VkPipeline p; VkPipelineLayout pl; int bad; } g_swz;   // (the replay thread's)
 static int swz_init(void) {   // the channel-mapping pipeline: 1, or 0 where it cannot be made (said once)
     if (g_swz.p || g_swz.bad) return !g_swz.bad;
@@ -1281,19 +1391,21 @@ static int swz_init(void) {   // the channel-mapping pipeline: 1, or 0 where it 
     if (g_swz.bad) VKLOG("[RED] the channel-mapping compute pipeline could not be made: colour textures with a channel mapping that the CPU cannot map keep the dummy under texel buffer bindings");
     return !g_swz.bad;
 }
-// im's row 0 of level 0 (layer 0, slice 0: n texels of nc components of cb bytes) with the mapping codes applied (vk_swz_codes; one: ONE's bits), in the scratch buffer, in the
-// upload command buffer ucb after the caller's barrier. The buffer and *off, where its n x 4 x cb mapped bytes start, for the caller's copy out of it; VK_NULL_HANDLE (nothing
-// recorded) where the pipeline or the buffer cannot be had
-static VkBuffer stage_swz(VkCommandBuffer ucb, const vkimg_t *im, uint32_t n, unsigned nc, unsigned cb, uint32_t one, uint32_t codes, VkDeviceSize *off) {
-    VkDeviceSize in = ((VkDeviceSize)n * nc * cb + 15) & ~(VkDeviceSize)15, out = (VkDeviceSize)n * 4 * cb;   // (the row as the image holds it, then the mapped texels)
-    if (!swz_init()) return VK_NULL_HANDLE;
+// im's row 0 of level 0 (layer 0, slice 0: n texels of nc components of cb bytes) with the mapping codes applied (vk_swz_codes; one: ONE's bits; srgb: 8-bit sRGB components, written
+// as linear halves), in the scratch buffer, in the upload command buffer ucb after the caller's barrier. The buffer and *off, where its mapped texels start (n x 4 x cb bytes, an sRGB
+// row's n x 8), for the caller's copy out of it; VK_NULL_HANDLE (nothing recorded) where the pipeline or the buffer cannot be had
+static VkBuffer stage_swz(VkCommandBuffer ucb, const vkimg_t *im, uint32_t n, unsigned nc, unsigned cb, uint32_t one, uint32_t codes, int srgb, VkDeviceSize *off) {
+    VkDeviceSize in = ((VkDeviceSize)n * nc * cb + 15) & ~(VkDeviceSize)15, out = (VkDeviceSize)n * 4 * (srgb ? 2 : cb), lut = in + ((out + 15) & ~(VkDeviceSize)15);   // (the row as the image holds it, the mapped texels, the sRGB table)
+    VkDeviceSize total = srgb ? lut + 1024 : in + out;
+    if (!swz_init() || !dzf_buf(total)) return VK_NULL_HANDLE;
+    if (srgb) { uint16_t t[512]; vk_srgb_halves(t); vkCmdUpdateBuffer(ucb, g_dzf.b, lut, sizeof t, t); }   // (before the row's copy: stage_image's barrier orders both before the pass)
     VkBufferImageCopy r = {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {n, 1, 1}};
-    VkBuffer b = stage_image(ucb, im, &r, 1, in + out, 0);
+    VkBuffer b = stage_image(ucb, im, &r, 1, total, 0);   // (the buffer holds total already: not made again)
     if (!b) return VK_NULL_HANDLE;
-    swz_pc pc = {n, 0, (uint32_t)(in / 4), nc, cb, codes, one};
+    swz_pc pc = {n, 0, (uint32_t)(in / 4), nc, cb, codes, one, srgb ? (uint32_t)(lut / 4) : 0};
     uint32_t groups = (n + 63) / 64, gx = groups < 65535 ? groups : 65535, gy = (groups + gx - 1) / gx;
     VkDescriptorSet set = vk_alloc_set(g_dzf.dl);
-    VkDescriptorBufferInfo bi = {b, 0, in + out};
+    VkDescriptorBufferInfo bi = {b, 0, total};
     VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &bi, NULL};
     vkUpdateDescriptorSets(V.dev, 1, &w, 0, NULL);
     vkCmdBindPipeline(ucb, VK_PIPELINE_BIND_POINT_COMPUTE, g_swz.p);
@@ -1405,29 +1517,41 @@ static int bc_standin_ok(const vkimg_t *im, const vkfmt_t *cf, const vkfmt_t *vf
 // (as3d_base; only those, down the chain), so a read samples the same texture at a lower resolution (as a sampler whose LOD starts there would), not zeros: Romance of the Three
 // Kingdoms 8 Remake leaves BC3 textures of 64x4096 and 4096x2048 under d07ed992f95ff00f's sampler3D binding 1, and an Adreno 740 under Turnip makes 3D images up to 2048 (and none
 // of BC formats: their copy is decoded on the CPU, as above, from that level): 30 [RED] lines and a dummy each draw before (build 1.0.1-19). The 12 MB cap is the chosen levels'
-// (as3d_bytes); a texture the device's 3D images hold whole keeps the cap on its own memory, as before. Not measured on the hardware which level the Switch reads there either
+// texels (as3d_bytes) and moves the first level down as the device's limits do: a 2048x2048 RGBA8 texture's copy starts at its 1024x1024 level (16 MB at level 0). Not measured on
+// the hardware which level the Switch reads there either.
+// A texture none of whose levels fits (one of a single level: the same game's 4096x2048 BC3 one under 160ff6c133d34079's sampler3D binding 9, 32 [RED] lines in build 1.0.1-20,
+// after the first levels above) gives a copy of one level made on the CPU from guest storage (as3d_down_fill: vk_tex_down_level): its smallest level deswizzled (and decoded, where
+// it holds blocks), halved with a box filter (vk_tex_down2) until a 3D image holds it within the cap (as3d_down: the halvings; a 4096x2048 BC3 one: 2048x1024 RGBA8, 8 MB), made again
+// after a CPU-side fill. Only where its guest storage is its content (the CPU reads it, the GPU has not written it), and of the formats vk_tex_down_kind filters (not integer or
+// packed ones, not depth); else the dummy and the [RED] line, which says which. The CPU's pass is long for a large level (a 4096x2048 BC3 one: 8 million texels decoded), once a fill
 enum { AS3D_MAX = 12 << 20 };
 uint64_t g_as3d_made, g_as3d_copies, g_as3d_binds, g_as3d_bytes;   // (gfx_vk.h)
 // whether an image holds blocks (a compressed format the device samples as such; one decoded on the CPU at its upload holds texels): a copy of its row one texel high, through
 // a buffer in texels of its format's size, would cut the blocks and misread their bytes as texels, so the 1D copies here and below refuse it
 static int img_blocks(const vkimg_t *im) { const vkfmt_t *f = vk_fmt(im->nvn_format); return f && f->compressed && !f->dec; }
 __thread const char *vk_view_no3d;
-static const char *const as3d_why[] = {NULL, "its layer is over the 12 MB cap", "the device has no 3D image of its format and size", "its image could not be made",
+static const char *const as3d_why[] = {NULL, "larger than the device's 3D images or the 12 MB cap at each of its levels, and a depth texture (none is downscaled)",
+                                       "the device has no 3D image of its format and size", "its image could not be made",
                                        "its depth format has no colour format that reads it", "the D24 depth-to-float compute pipeline could not be made",
-                                       "its levels from the first one the device's 3D images hold are over the 12 MB cap",
-                                       "larger than the device's 3D images at each of its levels (no lower level to copy)"};   // (im->as3d_no: refused once)
+                                       "larger than the device's 3D images or the 12 MB cap at each of its levels, and its content is only the GPU's (the CPU downscales from guest storage only)",
+                                       "larger than the device's 3D images or the 12 MB cap at each of its levels, and the CPU has no box filter for its format (integer, packed, or another host format)"};   // (im->as3d_no: refused once)
 // the largest 3D image of a format: its maxExtent (vkGetPhysicalDeviceImageFormatProperties) within the device's maxImageDimension3D (0: none given)
 static VkExtent3D as3d_max(VkExtent3D e) { uint32_t m = V.props.limits.maxImageDimension3D; if (m) { if (e.width > m) e.width = m; if (e.height > m) e.height = m; } return e; }
-// the first of levels levels of a w x h texture whose size a 3D image of at most max holds (levels where none does)
-static uint32_t as3d_level(uint32_t w, uint32_t h, uint32_t levels, VkExtent3D max) {
+// a copy's memory, as the cap reckons it: levels n of a w x h texture from level b (texels in blocks of bw x bh of bpb bytes)
+static uint64_t as3d_bytes(uint32_t w, uint32_t h, uint32_t b, uint32_t n, unsigned bw, unsigned bh, unsigned bpb) {
+    uint64_t t = 0;
+    for (uint32_t l = b; l < b + n && l < 32; l++) { uint64_t lw = w >> l ? w >> l : 1, lh = h >> l ? h >> l : 1; t += (lw + bw - 1) / bw * ((lh + bh - 1) / bh) * bpb; }
+    return t;
+}
+// the first of levels levels of a w x h texture whose size a 3D image of at most max holds and whose levels from it are within the cap (levels where none is)
+static uint32_t as3d_level(uint32_t w, uint32_t h, uint32_t levels, VkExtent3D max, unsigned bw, unsigned bh, unsigned bpb) {
     uint32_t b = 0;
-    while (b < levels && b < 32 && ((w >> b ? w >> b : 1) > max.width || (h >> b ? h >> b : 1) > max.height)) b++;
+    while (b < levels && b < 32 && ((w >> b ? w >> b : 1) > max.width || (h >> b ? h >> b : 1) > max.height || as3d_bytes(w, h, b, levels - b, bw, bh, bpb) > AS3D_MAX)) b++;
     return b < 32 ? b : levels;
 }
-// a copy's memory from level b of a w x h texture down (texels in blocks of bw x bh of bpb bytes), its chain a third more, as the cap reckons it
-static uint64_t as3d_bytes(uint32_t w, uint32_t h, uint32_t b, unsigned bw, unsigned bh, unsigned bpb) {
-    uint64_t lw = w >> b ? w >> b : 1, lh = h >> b ? h >> b : 1;
-    return (lw + bw - 1) / bw * ((lh + bh - 1) / bh) * bpb * 4 / 3;
+// whether a texture's guest storage is its image's content and the CPU reads it: block-linear memory, not sparse, and the GPU has not written the image (a CPU-made copy's source)
+static int as3d_cpu_reads(const vkimg_t *im, const tex_t *t) {
+    return t && t->mem && !sparse_tex(t) && !(t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_SPARSE)) && !im->gpu_w;
 }
 // the nvn format of a format bc_target decodes into (a decoded copy's own: tex_view then views it in that format, not the texture's block-compressed one)
 static int nvn_of_decoded(VkFormat vk) {
@@ -1438,8 +1562,9 @@ static int nvn_of_decoded(VkFormat vk) {
 // formats im's do (tex_view): its format list where it has one (DM_VK_UBWC), MUTABLE_FORMAT where it had it. A depth image's copy is a colour image of its depth in one format
 // (vk_depth_float_fmt), with no list, and its nvn format the colour one's (R16 0x06, R32F 0x0A); a block-compressed one the device has no 3D image of, in its decoded format
 // (bc_target, nvn_of_decoded). Sampled and copied only: no storage or attachment usage. A 1D image's copy is w x 1 x 1 (its h is 1). Where the device's 3D images do not hold
-// im's level 0, the copy holds its levels from the first one they hold (as3d_base, as3d_level; a decoded copy's in the decoded format's limits), and the cap is theirs (as3d_bytes)
-static vkimg_t *as3d_new(const vkimg_t *im, int *no) {
+// im's level 0 within the cap, the copy holds its levels from the first one they hold so (as3d_base, as3d_level; a decoded copy's in the decoded format's limits); where they hold
+// none, one level halved on the CPU (as3d_down, from its smallest level, as3d_base; t: its texture, whose guest storage it is made from)
+static vkimg_t *as3d_new(const vkimg_t *im, const tex_t *t, int *no) {
     VkImageUsageFlags u = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     VkImageCreateFlags fl = im->cflags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT; VkImageFormatProperties fp;
     VkFormat fmt = im->fmt, fmt2 = im->fmt2; int fixed = im->fixed_fmt, nvn = im->nvn_format;
@@ -1453,24 +1578,35 @@ static vkimg_t *as3d_new(const vkimg_t *im, int *no) {
         fmt2 = VK_FORMAT_UNDEFINED; fixed = 0; fl = 0; nvn = fmt == VK_FORMAT_R16_UNORM ? 0x06 : 0x0A; bw = bh = 1; bpb = bytes;
     }
     int q = !vkGetPhysicalDeviceImageFormatProperties(V.pd, fmt, VK_IMAGE_TYPE_3D, VK_IMAGE_TILING_OPTIMAL, u, fl, &fp), dec = 0;
-    uint32_t base = q ? as3d_level(im->w, im->h, im->levels, as3d_max(fp.maxExtent)) : 0;
+    uint32_t base = q ? as3d_level(im->w, im->h, im->levels, as3d_max(fp.maxExtent), bw, bh, bpb) : 0;
     int ok = q && base < im->levels && fp.maxMipLevels >= im->levels - base;
     if (!ok && im->aspect == VK_IMAGE_ASPECT_COLOR_BIT && bf && bf->compressed && !bf->dec && bf->vk >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && bf->vk <= VK_FORMAT_BC7_SRGB_BLOCK) {
-        vkfmt_t df = *bf; bc_target(&df);   // (blocks the device has no 3D image of: their texels, decoded on the CPU)
+        vkfmt_t df = *bf; bc_target(&df);   // (blocks the device has no 3D image of, or none of whose levels fits: their texels, decoded on the CPU; its own bytes, more than its blocks')
         fmt = df.vk; fmt2 = VK_FORMAT_UNDEFINED; fixed = 0; fl = 0; nvn = nvn_of_decoded(df.vk); bw = bh = 1; bpb = df.dbpp; dec = 1;
         q = !vkGetPhysicalDeviceImageFormatProperties(V.pd, fmt, VK_IMAGE_TYPE_3D, VK_IMAGE_TILING_OPTIMAL, u, fl, &fp);
-        base = q ? as3d_level(im->w, im->h, im->levels, as3d_max(fp.maxExtent)) : 0;
-        if (as3d_bytes(im->w, im->h, base, 1, 1, df.dbpp) > AS3D_MAX) { *no = base ? 6 : 1; return NULL; }   // (its own bytes: a decoded copy is larger than its blocks)
+        base = q ? as3d_level(im->w, im->h, im->levels, as3d_max(fp.maxExtent), 1, 1, df.dbpp) : 0;
         ok = q && base < im->levels && fp.maxMipLevels >= im->levels - base;
     }
-    if (!ok) { *no = q && base >= im->levels ? 7 : 2; return NULL; }
-    if (base && as3d_bytes(im->w, im->h, base, bw, bh, bpb) > AS3D_MAX) { *no = 6; return NULL; }   // (level 0 a 3D image holds: as3d_get's cap on its image's memory)
-    uint32_t w = im->w >> base ? im->w >> base : 1, h = im->h >> base ? im->h >> base : 1, levels = im->levels - base;
-    if (base) { static int nb; if (nb++ < 16) VKLOG("texture %ux%u (%u levels, nvn format %#x) read as a 3D image: its 3D copy holds its levels from %u (%ux%u, %u levels%s), the first the device's 3D images of %s hold (up to %ux%u)",
-                                                      im->w, im->h, im->levels, im->nvn_format, base, w, h, levels, dec ? ", decoded on the CPU" : "", dec ? "the decoded format" : "its format",
-                                                      as3d_max(fp.maxExtent).width, as3d_max(fp.maxExtent).height); }
+    if (!ok && !q) { *no = 2; return NULL; }
+    uint32_t w, h, levels, down = 0;
+    if (!ok) {   // no level a 3D image holds within the cap: the smallest, halved on the CPU from guest storage until one does (as3d_down_fill)
+        unsigned dn, dcb; VkExtent3D mx = as3d_max(fp.maxExtent);
+        if (im->aspect != VK_IMAGE_ASPECT_COLOR_BIT) { *no = 1; return NULL; }
+        if (!vk_tex_down_kind(fmt, &dn, &dcb) || dn * dcb != bpb || (!dec && (!bf || bf->vk != im->fmt))) { *no = 7; return NULL; }   // (guest texels in the copy's format)
+        if (!as3d_cpu_reads(im, t)) { *no = 6; return NULL; }
+        base = im->levels - 1; uint32_t sw = im->w >> base ? im->w >> base : 1, sh0 = im->h >> base ? im->h >> base : 1;
+        do { down++; w = sw >> down ? sw >> down : 1; h = sh0 >> down ? sh0 >> down : 1; } while ((w > mx.width || h > mx.height || (uint64_t)w * h * bpb > AS3D_MAX) && down < 32);
+        levels = 1;
+        static int nd; if (nd++ < 16) VKLOG("texture %ux%u (%u levels, nvn format %#x) read as a 3D image: none of its levels fits the device's 3D images of %s (up to %ux%u) within the 12 MB cap: its 3D copy is its level %u (%ux%u) halved %u times on the CPU from guest storage%s (%ux%u)",
+                                            im->w, im->h, im->levels, im->nvn_format, dec ? "the decoded format" : "its format", mx.width, mx.height, base, sw, sh0, down, dec ? ", decoded" : "", w, h);
+    } else {
+        w = im->w >> base ? im->w >> base : 1; h = im->h >> base ? im->h >> base : 1; levels = im->levels - base;
+        if (base) { static int nb; if (nb++ < 16) VKLOG("texture %ux%u (%u levels, nvn format %#x) read as a 3D image: its 3D copy holds its levels from %u (%ux%u, %u levels%s), the first the device's 3D images of %s hold (up to %ux%u) within the 12 MB cap",
+                                                          im->w, im->h, im->levels, im->nvn_format, base, w, h, levels, dec ? ", decoded on the CPU" : "", dec ? "the decoded format" : "its format",
+                                                          as3d_max(fp.maxExtent).width, as3d_max(fp.maxExtent).height); }
+    }
     vkimg_t *sh = calloc(1, sizeof *sh); if (!sh) { *no = 3; return NULL; }
-    sh->w = w; sh->h = h; sh->d = 1; sh->layers = 1; sh->levels = levels; sh->as3d_base = base; sh->samples = 1; sh->target = NVN_TEXTURE_TARGET_3D; sh->nvn_format = nvn;
+    sh->w = w; sh->h = h; sh->d = 1; sh->layers = 1; sh->levels = levels; sh->as3d_base = base; sh->as3d_down = down; sh->samples = 1; sh->target = NVN_TEXTURE_TARGET_3D; sh->nvn_format = nvn;
     sh->fmt = fmt; sh->vtype = VK_IMAGE_VIEW_TYPE_3D; sh->aspect = VK_IMAGE_ASPECT_COLOR_BIT; sh->fixed_fmt = fixed; sh->fmt2 = fmt2; sh->usage = u; sh->cflags = fl;
     VkFormat fls[2] = {fmt, fmt2}; VkImageFormatListCreateInfo fli = {VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, NULL, fmt2 ? 2u : 1u, fls};
     VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, fixed ? &fli : NULL, fl, VK_IMAGE_TYPE_3D, fmt, {w, h, 1}, levels, 1, VK_SAMPLE_COUNT_1_BIT,
@@ -1486,9 +1622,24 @@ static vkimg_t *as3d_new(const vkimg_t *im, int *no) {
 // A block-compressed image's levels of layer ly decoded on the CPU from its texture's guest storage (t: its blocks deswizzled level by level, bc_decode into bc_target's format) and
 // uploaded into its decoded copy sh through scratch memory, in cb after as3d_copy's barrier. Only while the GPU has not written the image (its guest storage is then its content) and
 // its storage is block-linear memory the CPU reads. 1: recorded
+// im's level as3d_base of layer ly halved as3d_down times on the CPU from its texture's guest storage (vk_tex_down_level: deswizzled, decoded where it holds blocks; t->d in the
+// image's own format) and uploaded into sh's one level through scratch memory, in cb after as3d_copy's barrier. Only while the guest storage is the image's content (as3d_cpu_reads).
+// 1: recorded
+static int as3d_down_fill(VkCommandBuffer cb, vkimg_t *sh, const vkimg_t *im, uint32_t ly, const tex_t *t) {
+    if (!as3d_cpu_reads(im, t)) return 0;
+    nvn_texdesc d = t->d; d.format = im->nvn_format;
+    uint8_t *px = NULL; uint32_t w = 0, h = 0; unsigned n, cbs;
+    if (!vk_tex_down_kind(sh->fmt, &n, &cbs) || !vk_tex_down_level(&d, t->mem, t->L.size, sh->as3d_base, ly, sh->fmt, sh->as3d_down, &px, &w, &h, NULL)) return 0;
+    if (w != sh->w || h != sh->h) { free(px); return 0; }
+    VkDeviceSize bytes = (VkDeviceSize)w * h * n * cbs; VkBuffer sb; VkDeviceSize so; uint8_t *dst = vk_scratch(bytes, 16, &sb, &so);
+    memcpy(dst, px, (size_t)bytes); free(px);
+    VkBufferImageCopy r = {so, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {w, h, 1}};
+    vkCmdCopyBufferToImage(cb, sb, sh->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+    return 1;
+}
 static int as3d_bc_fill(VkCommandBuffer cb, vkimg_t *sh, const vkimg_t *im, uint32_t ly, const tex_t *t) {
     const vkfmt_t *bf = vk_fmt(im->nvn_format);
-    if (!bf || !bf->bpb || !t || !t->mem || sparse_tex(t) || (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_SPARSE)) || im->gpu_w) return 0;
+    if (!bf || !bf->bpb || !as3d_cpu_reads(im, t)) return 0;
     vkfmt_t df = *bf; bc_target(&df);
     for (uint32_t l = 0; l < sh->levels && l < 16; l++) {   // (the copy's level l: im's level as3d_base + l)
         uint32_t sl = sh->as3d_base + l, w = im->w >> sl ? im->w >> sl : 1, h = im->h >> sl ? im->h >> sl : 1; size_t pitch = (size_t)((w + 3) / 4) * bf->bpb, slab = pitch * ((h + 3) / 4);
@@ -1513,7 +1664,9 @@ static int as3d_copy(vkimg_t *sh, const vkimg_t *im, uint32_t ly, const tex_t *t
     if (sh->layout != VK_IMAGE_LAYOUT_GENERAL) vk_tex_prepare(cb, sh);
     if (im->layout != VK_IMAGE_LAYOUT_GENERAL) return 1;
     int one_d = im->vtype == VK_IMAGE_VIEW_TYPE_1D || im->vtype == VK_IMAGE_VIEW_TYPE_1D_ARRAY;
-    if (im->aspect != VK_IMAGE_ASPECT_COLOR_BIT || one_d) {   // through the scratch buffer (one region a level, 16-byte aligned: a depth copy's offset must be a multiple of 4, a colour one's of its texel)
+    if (sh->as3d_down) {   // (a level halved on the CPU)
+        if (!as3d_down_fill(cb, sh, im, ly, t)) return 0;
+    } else if (im->aspect != VK_IMAGE_ASPECT_COLOR_BIT || one_d) {   // through the scratch buffer (one region a level, 16-byte aligned: a depth copy's offset must be a multiple of 4, a colour one's of its texel)
         VkFormat cf; unsigned bytes = 4; int conv = 0; VkBufferImageCopy r[32]; uint32_t n = 0; VkDeviceSize off = 0;
         VkImageAspectFlags as = im->aspect == VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
         if (as == VK_IMAGE_ASPECT_DEPTH_BIT) { if (!vk_depth_float_fmt(im->fmt, &cf, &bytes, &conv)) return 0; }
@@ -1546,15 +1699,14 @@ static vkimg_t *as3d_get(vkimg_t *im, const tex_t *t, uint32_t ly, int sten) {
                      !(im->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ? "its image cannot be copied from" : !vk_sub_open() ? "no submission is open" : NULL;
     if (no) { vk_view_no3d = no; return NULL; }
     vkimg_t *sh = im->as3d;
-    if (!sh && !im->as3d_no) {   // (refused once: no try at every read; over the cap on its own memory before any query, where the device's 3D images could hold its level 0)
-        uint32_t m = V.props.limits.maxImageDimension3D; int whole = !m || (im->w <= m && im->h <= m);
-        if (whole && im->vk_bytes / (im->layers ? im->layers : 1) > AS3D_MAX) im->as3d_no = 1; else if ((sh = as3d_new(im, &im->as3d_no))) { im->as3d = sh; cp_add(im, sh->vk_bytes); g_as3d_made++; } }
+    if (!sh && !im->as3d_no && (sh = as3d_new(im, t, &im->as3d_no))) { im->as3d = sh; cp_add(im, sh->vk_bytes); g_as3d_made++; }   // (refused once: no try at every read)
     if (!sh) { vk_view_no3d = as3d_why[im->as3d_no]; return NULL; }
     if (sh->as3d_layer != ly && sh->as3d_cgen && ((void)vk_upload_cmd(), sh->as3d_up == g_up_gen))   // (begun, so g_up_gen is this buffer's)
         VKRED_ONCE(178, "an array of %ux%u (%u layers, nvn format %#x) is read as a 3D image through views of layers %u and %u in one upload command buffer: its one 3D copy holds the last for both",
                    im->w, im->h, im->layers, im->nvn_format, sh->as3d_layer, ly);
     if ((sh->as3d_cgen != im->cgen + 1 || (im->gpu_w && sh->as3d_frame != g_tex_frame + 1) || sh->as3d_layer != ly) && !as3d_copy(sh, im, ly, t)) {   // (tried again at the next read)
-        vk_view_no3d = im->aspect != VK_IMAGE_ASPECT_COLOR_BIT ? "its depth could not be copied as floats (no scratch buffer for it, or its levels are over 16 MB)" :
+        vk_view_no3d = sh->as3d_down ? "it could not be downscaled on the CPU from guest storage (none the CPU reads, or the GPU wrote it)" :
+                       im->aspect != VK_IMAGE_ASPECT_COLOR_BIT ? "its depth could not be copied as floats (no scratch buffer for it, or its levels are over 16 MB)" :
                        sh->fmt != im->fmt ? "its blocks could not be decoded from guest storage (none the CPU reads, or the GPU wrote it)" : "its copy could not be staged (no scratch buffer for it)";
         return NULL; }
     g_as3d_binds++; return sh;
@@ -2206,7 +2358,7 @@ enum { TB2D_BYTES = 64 << 10, TB2D_TAIL = 4 << 10, TB2D_COUNT = 256, TB2D_BUDGET
 uint64_t g_tb2d_made, g_tb2d_copies, g_tb2d_binds, g_tb2d_evicted;   // (gfx_vk.h)
 static uint64_t g_tb2d_tick;   // reads of copies so far (a copy's used: the replay thread's)
 uint64_t g_tb2d_bc_rows, g_tb2d_swz_rows, g_tb2d_depth_rows, g_tb2d_swz_gpu_rows;   // of the copies: rows of a block-compressed texture decoded on the CPU, rows mapped on the CPU, rows of a depth texture's depth, rows mapped on the GPU
-__thread uint32_t vk_tb2d_texels; __thread int vk_tb2d_vkfmt, vk_tb2d_how;   // the last vk_tbuf_view_2d's row: its texels, the view's VkFormat and how it is filled (TB2D_GPU ..., gfx_vk.h)
+__thread uint32_t vk_tb2d_texels; __thread int vk_tb2d_vkfmt, vk_tb2d_how, vk_tb2d_sw[4];   // the last vk_tbuf_view_2d's row: its texels, the view's VkFormat, how it is filled (TB2D_GPU ..., gfx_vk.h), and its mapping
 static const char *const tb2d_why[] = {NULL, "its row is over 64 KB", "its buffer could not be made", "its block-compressed level 0 cannot be decoded for the row (over 4 MB, or refused)",
                                        "its channels are swizzled and its row cannot be read from its guest storage (refused)",
                                        "its channels are swizzled and the channel-mapping compute pipeline could not be made (shaders/swzrow.comp)"};   // (im->tb2d_no: refused once, not tried at every read)
@@ -2315,14 +2467,14 @@ static int tb2d_swz_gpu(struct vk_tb2d *c, const vkimg_t *im, VkFormat vk, const
     vk_img_barrier_all(cb);   // after im's upload or clear in this buffer, and after the earlier submissions' reads of the buffer (and of the scratch buffer)
     if (!c->zeroed) { vkCmdFillBuffer(cb, c->buf, 0, VK_WHOLE_SIZE, 0); c->zeroed = 1; if (im->layout == VK_IMAGE_LAYOUT_GENERAL) vk_img_barrier_all(cb); }   // (the row's copy writes over the fill)
     if (im->layout != VK_IMAGE_LAYOUT_GENERAL) return 1;
-    VkDeviceSize off = 0; VkBuffer sb = stage_swz(cb, im, im->w, nc, cbytes, one, codes, &off);
+    int srgb = vk_swz_srgb(vk); VkDeviceSize off = 0; VkBuffer sb = stage_swz(cb, im, im->w, nc, cbytes, one, codes, srgb, &off);
     if (!sb) return 0;
-    VkBufferCopy k = {off, 0, (VkDeviceSize)im->w * 4 * cbytes}; vkCmdCopyBuffer(cb, sb, c->buf, 1, &k);
+    VkBufferCopy k = {off, 0, (VkDeviceSize)im->w * 4 * (srgb ? 2 : cbytes)}; vkCmdCopyBuffer(cb, sb, c->buf, 1, &k);
     c->cgen = im->cgen + 1; c->frame = g_tex_frame + 1; c->up = g_up_gen; c->key = key; g_tb2d_copies++; g_tb2d_swz_gpu_rows++;
     return 1;
 }
 VkBufferView vk_tbuf_view_2d(const tex_t *t, const view_t *vw, int as_float, int *cls, const char **why) {   // (gfx_vk.h)
-    *cls = 0; *why = NULL; vk_tb2d_how = TB2D_GPU; vk_tb2d_vkfmt = 0; vk_tb2d_texels = 0;
+    *cls = 0; *why = NULL; vk_tb2d_how = TB2D_GPU; vk_tb2d_vkfmt = 0; vk_tb2d_texels = 0; memset(vk_tb2d_sw, 0, sizeof vk_tb2d_sw);
     static const char *const kind = "multisampled, or of a target with no row 0 to read", *form = "its format is not an uncompressed colour or depth format of its image's texel size";
     static const char *const swzd = "its channels are swizzled (a texel buffer view has no channel mapping)";
     if (!vk_sub_open()) { *why = "outside a submission"; return VK_NULL_HANDLE; }
@@ -2339,11 +2491,12 @@ VkBufferView vk_tbuf_view_2d(const tex_t *t, const view_t *vw, int as_float, int
     } else if (tf->stencil) { *why = "a stencil texture (a texel buffer row holds a depth texture's depth)"; return VK_NULL_HANDLE; }
     else if (f->compressed || f->dec || f->depth || f->stencil || f->bpb != tf->bpb || !f->bpb) { *why = form; return VK_NULL_HANDLE; }
     VkComponentMapping sm = sample_swizzle(&f->swz, t, vw, 0); int sw[4] = {(int)sm.r, (int)sm.g, (int)sm.b, (int)sm.a};
+    memcpy(vk_tb2d_sw, sw, sizeof sw);
     if (bc && !swz_plain_in(sm, bcvf)) { *why = swzd; return VK_NULL_HANDLE; }
     // a mapping a colour texture's view cannot apply: its row read and mapped on the CPU from its guest storage (above) where that is its content, else mapped on the GPU from its
     // image (tb2d_swz_gpu); either in the formats vk_swz_fmt maps
     VkFormat dvf = VK_FORMAT_UNDEFINED, swvf = VK_FORMAT_UNDEFINED; unsigned dbytes = 0, swbpt = 0; int dconv = 0;
-    int swz = !bc && !swz_plain_in(sm, dep ? VK_FORMAT_R32_SFLOAT : f->vk);   // (a depth row is read through a one-component view)
+    int swz = !bc && (!swz_plain_in(sm, dep ? VK_FORMAT_R32_SFLOAT : f->vk) || vk_swz_srgb(f->vk));   // (a depth row is read through a one-component view; an sRGB one is mapped into linear values)
     if (swz && dep) { *why = "its channels are swizzled (a texel buffer view has no channel mapping) and its depth is only on the GPU"; return VK_NULL_HANDLE; }
     if (swz && !vk_swz_fmt(f->vk, &swvf, &swbpt)) { *why = "its channels are swizzled (a texel buffer view has no channel mapping) and its format is not one whose channels the CPU maps"; return VK_NULL_HANDLE; }
     // on the CPU where it reads the storage (not linear or sparse), while the GPU has not written the image (below)

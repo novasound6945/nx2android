@@ -29,6 +29,7 @@ STUBS = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include "nxnative/dm/gfx/nvn/nvn_obj.h"
 #include "nxnative/dm/gfx/nvn/nvn_hmap.h"
 static char logs[64][768]; static int nlog, nred;   // the replay's log lines (VKLOG), the [RED] ones counted
@@ -53,10 +54,11 @@ static const vkfmt_t D16F = {.vk = VK_FORMAT_D16_UNORM, .kind = 1, .bpb = 2, .bw
 static const vkfmt_t D24S8F = {.vk = VK_FORMAT_D24_UNORM_S8_UINT, .kind = 1, .bpb = 4, .bw = 1, .bh = 1, .depth = 1, .stencil = 1}, S8F = {.vk = VK_FORMAT_S8_UINT, .kind = 1, .bpb = 1, .bw = 1, .bh = 1, .stencil = 1, .is_int = 1};
 static const vkfmt_t R16F_ = {.vk = VK_FORMAT_R16_UNORM, .kind = 1, .bpb = 2, .bw = 1, .bh = 1}, R32F_ = {.vk = VK_FORMAT_R32_SFLOAT, .kind = 1, .bpb = 4, .bw = 1, .bh = 1};
 static const vkfmt_t BC7F = {.vk = VK_FORMAT_BC7_UNORM_BLOCK, .kind = 1, .bpb = 16, .bw = 4, .bh = 4, .compressed = 1};
+static const vkfmt_t RGBA8UI = {.vk = VK_FORMAT_R8G8B8A8_UINT, .kind = 1, .bpb = 4, .bw = 1, .bh = 1, .is_int = 1};
 static const vkfmt_t BC3F = {.vk = VK_FORMAT_BC3_UNORM_BLOCK, .kind = 1, .bpb = 16, .bw = 4, .bh = 4, .compressed = 1};   // (RGBA DXT5: nvn 0x44)
 static const vkfmt_t BC1DEC = {.vk = VK_FORMAT_R8G8B8A8_UNORM, .kind = 1, .bpb = 8, .bw = 4, .bh = 4, .dec = 1, .dbpp = 4};   // (BC1 decoded on the CPU at its upload: its image holds texels)
 static const vkfmt_t *vk_fmt(int f) {   // (gfx_vk_tex.c's table, for the formats this harness binds)
-    switch (f) { case 0x31: return &S8F; case 0x32: return &D16F; case 0x34: return &D32F; case 0x35: return &D24S8F; case 0x06: return &R16F_; case 0x0A: return &R32F_; case 0x4d: return &BC7F; case 0x44: return &BC3F; case 0x42: return &BC1DEC; default: return &RGBA8; } }
+    switch (f) { case 0x31: return &S8F; case 0x32: return &D16F; case 0x34: return &D32F; case 0x35: return &D24S8F; case 0x06: return &R16F_; case 0x0A: return &R32F_; case 0x4d: return &BC7F; case 0x44: return &BC3F; case 0x27: return &RGBA8UI; case 0x42: return &BC1DEC; default: return &RGBA8; } }
 static VkFormat vk_int_fmt(uint32_t bytes, int sint) { (void)bytes; (void)sint; return VK_FORMAT_UNDEFINED; }
 // the texture being bound: its registration and the image vk_tex finds for it
 static tex_t cur_tex; static vkimg_t *cur_im; static int sub_open = 1; static const view_t *cur_view;   // (cur_view: the registration's texture view, NULL none)
@@ -119,6 +121,17 @@ VkImageView vk_tex_view_as(const tex_t *t, const view_t *vw, int dim, int arraye
 #define DZ_BUF ((VkBuffer)(uintptr_t)0x5c)
 static int dzf_bad, dz_refuse, dz_conv; static uint32_t dz_n; static VkDeviceSize dz_bytes; static VkBufferImageCopy dz_r[32]; static VkImage dz_img;
 static int dzf_init(void) { return !dzf_bad; }
+// a level read and halved on the CPU from guest storage (gfx_vk_tex.c vk_tex_down_level, with its own tests in tests/test_vk_small_tex.py): what it was asked, a level of the size it
+// gives (0x3c bytes), or none (down_refuse)
+static int ndown, down_refuse; static unsigned down_level, down_layer, down_steps, down_fmt; static VkFormat down_vk;
+int vk_tex_down_kind(VkFormat vk, unsigned *n, unsigned *cb);
+static int vk_tex_down_level(const nvn_texdesc *d, const void *mem, uint64_t size, unsigned level, unsigned layer, VkFormat vk, uint32_t steps, uint8_t **out, uint32_t *ow, uint32_t *oh, const char **why) {
+    (void)size; (void)why; ndown++; down_level = level; down_layer = layer; down_steps = steps; down_vk = vk; down_fmt = (unsigned)d->format; assert(mem);
+    if (down_refuse) return 0;
+    unsigned n, cb; assert(vk_tex_down_kind(vk, &n, &cb));
+    uint32_t w = d->width >> level ? d->width >> level : 1, h = d->target == 0 || d->target == 3 ? 1 : d->height >> level ? d->height >> level : 1;
+    for (uint32_t i = 0; i < steps; i++) { w = w > 1 ? w / 2 : 1; h = h > 1 ? h / 2 : 1; }
+    *out = malloc((size_t)w * h * n * cb); assert(*out); memset(*out, 0x3c, (size_t)w * h * n * cb); *ow = w; *oh = h; return 1; }
 static VkBuffer stage_image(VkCommandBuffer cb, const vkimg_t *im, const VkBufferImageCopy *r, uint32_t n, VkDeviceSize bytes, int conv) {
     assert(n <= 32); note('Z', cb, im->img); dz_img = im->img; dz_n = n; memcpy(dz_r, r, n * sizeof *r); dz_bytes = bytes; dz_conv = conv; return dz_refuse ? VK_NULL_HANDLE : DZ_BUF; }
 // U: a copy from a buffer into an image
@@ -226,9 +239,9 @@ int main(void) {
     // 7. over the cap: the dummy and the [RED] line, as before, which names the reason; refused once (no query at each read)
     nred = 0; int q = nquery, c = ncreate; uint64_t mis = g_desc_misfit;
     vkimg_t *big = image2d(2048, 1537, 1, (12u << 20) + 4096); use(big, NVN_TEXTURE_TARGET_2D); submission(); ii = bind3d(0);
-    assert(!big->as3d && big->as3d_no && nquery == q && ncreate == c && ii.imageView == dummy_last && dummy_dim == 2 && !dummy_storage && g_desc_misfit == mis + 1);
-    assert(nred == 1 && strstr(last_log(), "[RED] shader ae839f0c53f1f54c binding 3: texture id 10670") && strstr(last_log(), "view type (no 3D copy of it: its layer is over the 12 MB cap); a typed dummy instead"));
-    submission(); ii = bind3d(0); assert(ii.imageView == dummy_last && nquery == q && ncreate == c && nred == 2);
+    assert(!big->as3d && big->as3d_no == 6 && nquery == q + 1 && ncreate == c && ii.imageView == dummy_last && dummy_dim == 2 && !dummy_storage && g_desc_misfit == mis + 1);
+    assert(nred == 1 && strstr(last_log(), "[RED] shader ae839f0c53f1f54c binding 3: texture id 10670") && strstr(last_log(), "view type (no 3D copy of it: larger than the device's 3D images or the 12 MB cap at each of its levels, and its content is only the GPU's (the CPU downscales from guest storage only)); a typed dummy instead"));
+    submission(); ii = bind3d(0); assert(ii.imageView == dummy_last && nquery == q + 1 && ncreate == c && nred == 2);   // (over the cap at its one level, no guest storage to halve: refused once)
     //    at the cap (a 2048x1536 RGBA8 texture, 12 MB): a copy
     vkimg_t *cap = image2d(2048, 1536, 1, 12u << 20); use(cap, NVN_TEXTURE_TARGET_2D); submission(); ii = bind3d(0); assert(cap->as3d && ii.imageView != dummy_last && ncreate == c + 1);
     // 8. a device with no 3D image of the format: the dummy and the reason, asked once
@@ -265,7 +278,7 @@ int main(void) {
     cur_view = NULL;
     //     a layer over the cap (2048x2048 RGBA16F, 4 layers: 32 MB a layer): the dummy and the reason
     vkimg_t *barr = image2d(2048, 2048, 1, 4ull * (32u << 20)); barr->layers = 4; barr->vtype = VK_IMAGE_VIEW_TYPE_2D_ARRAY; use(barr, NVN_TEXTURE_TARGET_2D_ARRAY); submission(); ii = bind3d(0);
-    assert(!barr->as3d && ii.imageView == dummy_last && ncreate == c + 1 && nred == 2 && strstr(last_log(), "target 4 2048x2048x4") && strstr(last_log(), "(no 3D copy of it: its layer is over the 12 MB cap)"));
+    assert(!barr->as3d && ii.imageView == dummy_last && ncreate == c + 1 && nred == 2 && strstr(last_log(), "target 4 2048x2048x4") && strstr(last_log(), "(no 3D copy of it: larger than the device's 3D images or the 12 MB cap at each of its levels, and its content is only the GPU's"));
     // 11. kinds the copy does not take keep the dummy and the line, which says why: multisampled; a storage binding (no copy tried). A cube texture and a cube view of a 2D array give
     //     their layer 0 (face +X of the first cube), image to image
     c = ncreate; nred = 0;
@@ -470,7 +483,7 @@ int main(void) {
     assert(copy_r[0].srcSubresource.mipLevel == 1 && copy_r[0].dstSubresource.mipLevel == 0 && copy_r[0].extent.width == 2048 && copy_r[0].extent.height == 1024 && copy_r[0].extent.depth == 1);
     assert(copy_r[1].srcSubresource.mipLevel == 2 && copy_r[1].dstSubresource.mipLevel == 1 && copy_r[1].extent.width == 1024 && copy_r[1].extent.height == 512);
     assert(last_view.image == wsh->img && last_view.viewType == VK_IMAGE_VIEW_TYPE_3D && last_view.subresourceRange.baseMipLevel == 0 && last_view.subresourceRange.levelCount == 2);
-    assert(logged("texture 4096x2048 (3 levels, nvn format 0x25) read as a 3D image: its 3D copy holds its levels from 1 (2048x1024, 2 levels), the first the device's 3D images of its format hold (up to 2048x2048)", NULL));
+    assert(logged("texture 4096x2048 (3 levels, nvn format 0x25) read as a 3D image: its 3D copy holds its levels from 1 (2048x1024, 2 levels), the first the device's 3D images of its format hold (up to 2048x2048) within the 12 MB cap", NULL));
     assert(wide->cp_bytes == wsh->vk_bytes);
     //     through a view of its level 2 alone: the copy's level 1; of its level 0 alone: the copy's 0, the nearest it has
     static view_t vl2b; vl2b.set_levels = 1; vl2b.base_level = 2; vl2b.nlevels = 1; cur_view = &vl2b; submission(); ii = bind3d_id(0, 10675);
@@ -497,7 +510,7 @@ int main(void) {
     assert(ndes == des0 + 1 && ndec == dec0 + 1 && des_level[des0] == 1 && des_pitch[des0] == 512 * 16 && dec_w[dec0] == 2048 && dec_h[dec0] == 1024);
     assert(nev == 3 && ev[2].op == 'U' && up_dst == b3->as3d->img && up_r[0].imageSubresource.mipLevel == 0 && up_r[0].imageExtent.width == 2048 && up_r[0].imageExtent.height == 1024);
     assert(ii.imageView != dummy_last && last_view.format == VK_FORMAT_R8G8B8A8_UNORM && !nred);
-    assert(logged("texture 4096x2048 (2 levels, nvn format 0x44) read as a 3D image: its 3D copy holds its levels from 1 (2048x1024, 1 levels, decoded on the CPU), the first the device's 3D images of the decoded format hold (up to 2048x2048)", NULL));
+    assert(logged("texture 4096x2048 (2 levels, nvn format 0x44) read as a 3D image: its 3D copy holds its levels from 1 (2048x1024, 1 levels, decoded on the CPU), the first the device's 3D images of the decoded format hold (up to 2048x2048) within the 12 MB cap", NULL));
     vkimg_t *b4 = bcimg(64, 4096, 2); b4->nvn_format = 0x44; b4->fmt = VK_FORMAT_BC3_UNORM_BLOCK; use(b4, NVN_TEXTURE_TARGET_2D); cur_tex.d.format = 0x44; cur_tex.mem = guest; cur_tex.L.size = sizeof guest;
     submission(); ii = bind3d(0);
     assert(b4->as3d && b4->as3d->as3d_base == 1 && made_ci.extent.width == 32 && made_ci.extent.height == 2048 && des_level[des0 + 1] == 1 && dec_w[dec0 + 1] == 32 && dec_h[dec0 + 1] == 2048 && ii.imageView != dummy_last && !nred);
@@ -509,15 +522,54 @@ int main(void) {
     assert(up_r[0].imageSubresource.mipLevel == 0 && up_r[0].imageExtent.width == 2048 && up_r[0].imageExtent.height == 2048 && ii.imageView != dummy_last);
     vkimg_t *l4 = image2d(4096, 1, 2, 4096 * 4 * 2); l4->vtype = VK_IMAGE_VIEW_TYPE_1D; l4->target = NVN_TEXTURE_TARGET_1D; use(l4, NVN_TEXTURE_TARGET_1D); submission(); ii = bind3d(0);
     assert(l4->as3d && l4->as3d->as3d_base == 1 && made_ci.extent.width == 2048 && made_ci.extent.height == 1 && dz_r[0].imageSubresource.mipLevel == 1 && up_r[0].imageSubresource.mipLevel == 0 && !nred);
-    //     what still has no copy: no level of it a 3D image holds (one level of 4096x4096), and levels from the first one held over the cap (4096x4096, its level 1: 16 MB of texels)
+    // 19. the cap moves the first level down too: a 2048x2048 RGBA8 texture of 3 levels (21 MB from level 0) the device's 3D images hold whole gives its levels from 1 (5 MB)
     c = ncreate;
-    vkimg_t *one = image2d(4096, 4096, 1, 4096ull * 4096 * 4); use(one, NVN_TEXTURE_TARGET_2D); submission(); ii = bind3d(0);
-    assert(!one->as3d && one->as3d_no == 7 && ii.imageView == dummy_last && ncreate == c && nred == 1 && strstr(last_log(), "(no 3D copy of it: larger than the device's 3D images at each of its levels (no lower level to copy))"));
-    vkimg_t *big2 = image2d(4096, 4096, 2, 4096ull * 4096 * 4 * 5 / 4); use(big2, NVN_TEXTURE_TARGET_2D); submission(); ii = bind3d(0);
-    assert(!big2->as3d && big2->as3d_no == 6 && ii.imageView == dummy_last && ncreate == c && nred == 2 && strstr(last_log(), "(no 3D copy of it: its levels from the first one the device's 3D images hold are over the 12 MB cap)"));
-    //     one the device's 3D images hold whole keeps the cap on its own memory, refused before any query, as before (2048x1537 RGBA8: case 7)
+    vkimg_t *cap2 = image2d(2048, 2048, 3, 2048ull * 2048 * 4 * 4 / 3); use(cap2, NVN_TEXTURE_TARGET_2D); submission(); ii = bind3d(0);
+    assert(cap2->as3d && cap2->as3d->as3d_base == 1 && !cap2->as3d->as3d_down && made_ci.extent.width == 1024 && made_ci.mipLevels == 2 && copy_r[0].srcSubresource.mipLevel == 1 && ii.imageView != dummy_last && !nred);
+    assert(logged("texture 2048x2048 (3 levels, nvn format 0x25) read as a 3D image: its 3D copy holds its levels from 1 (1024x1024, 2 levels), the first the device's 3D images of its format hold (up to 2048x2048) within the 12 MB cap", NULL));
+    //     none of its levels fits, its guest storage its content: its smallest level halved on the CPU until a 3D image holds it within the cap, one level, uploaded. 4096x4096 RGBA8 of
+    //     one level: halved twice (2048x2048 would be 16 MB), 1024x1024; refreshed after a CPU-side fill, not at a present; refused, the reason named, once the GPU writes it
+    c = ncreate; int nd9 = ndown;
+    vkimg_t *one = image2d(4096, 4096, 1, 4096ull * 4096 * 4); use(one, NVN_TEXTURE_TARGET_2D); cur_tex.mem = guest; cur_tex.L.size = sizeof guest; submission(); ii = bind3d(0);
+    vkimg_t *osh = one->as3d;
+    assert(osh && osh->as3d_down == 2 && osh->as3d_base == 0 && osh->w == 1024 && osh->h == 1024 && osh->levels == 1 && made_ci.extent.width == 1024 && made_ci.extent.height == 1024 && made_ci.mipLevels == 1);
+    assert(made_ci.format == VK_FORMAT_R8G8B8A8_UNORM && made_nlist == 2 && ncreate == c + 1 && ndown == nd9 + 1 && down_level == 0 && down_layer == 0 && down_steps == 2 && down_vk == VK_FORMAT_R8G8B8A8_UNORM && down_fmt == 0x25);
+    assert(nev == 3 && ev[0].op == 'B' && ev[1].op == 'P' && ev[2].op == 'U' && up_src == SCRATCH_BUF && up_dst == osh->img && up_n == 1 && up_r[0].imageExtent.width == 1024 && up_r[0].imageExtent.height == 1024 && up_r[0].imageSubresource.mipLevel == 0);
+    assert(ii.imageView != dummy_last && last_view.image == osh->img && last_view.subresourceRange.levelCount == 1 && !nred);
+    assert(logged("texture 4096x4096 (1 levels, nvn format 0x25) read as a 3D image: none of its levels fits the device's 3D images of its format (up to 2048x2048) within the 12 MB cap: its 3D copy is its level 0 (4096x4096) halved 2 times on the CPU from guest storage (1024x1024)", NULL));
+    submission(); use(one, NVN_TEXTURE_TARGET_2D); cur_tex.mem = guest; ii = bind3d(0); assert(nev == 0 && ndown == nd9 + 1);
+    g_tex_frame++; submission(); use(one, NVN_TEXTURE_TARGET_2D); cur_tex.mem = guest; ii = bind3d(0); assert(nev == 0 && ndown == nd9 + 1);   // (not the GPU's: nothing at a present)
+    one->cgen++; submission(); use(one, NVN_TEXTURE_TARGET_2D); cur_tex.mem = guest; ii = bind3d(0); assert(ndown == nd9 + 2 && copies_since(0) == 0 && ev[nev - 1].op == 'U');
+    one->gpu_w = 1; one->cgen++; submission(); use(one, NVN_TEXTURE_TARGET_2D); cur_tex.mem = guest; ii = bind3d(0);
+    assert(ii.imageView == dummy_last && ndown == nd9 + 2 && nred == 1 && strstr(last_log(), "(no 3D copy of it: it could not be downscaled on the CPU from guest storage (none the CPU reads, or the GPU wrote it))"));
+    //     4096x4096 of 2 levels (its level 1 over the cap): its level 1 halved once, 1024x1024
+    vkimg_t *big2 = image2d(4096, 4096, 2, 4096ull * 4096 * 4 * 5 / 4); use(big2, NVN_TEXTURE_TARGET_2D); cur_tex.mem = guest; cur_tex.L.size = sizeof guest; submission(); ii = bind3d(0);
+    assert(big2->as3d && big2->as3d->as3d_base == 1 && big2->as3d->as3d_down == 1 && made_ci.extent.width == 1024 && down_level == 1 && down_steps == 1 && ii.imageView != dummy_last && nred == 1);
+    //     the game's: a 4096x2048 BC3 one of one level on a device with no 3D image of BC formats: decoded and halved once, 2048x1024 RGBA8 (8 MB)
+    refuse_fmt = VK_FORMAT_BC3_UNORM_BLOCK;
+    vkimg_t *b5 = bcimg(4096, 2048, 1); b5->nvn_format = 0x44; b5->fmt = VK_FORMAT_BC3_UNORM_BLOCK; use(b5, NVN_TEXTURE_TARGET_2D); cur_tex.d.format = 0x44; cur_tex.mem = guest; cur_tex.L.size = sizeof guest;
+    submission(); ii = bind3d(0);
+    assert(b5->as3d && b5->as3d->as3d_down == 1 && b5->as3d->nvn_format == 0x25 && made_ci.format == VK_FORMAT_R8G8B8A8_UNORM && made_ci.extent.width == 2048 && made_ci.extent.height == 1024 && !made_nlist);
+    assert(down_fmt == 0x44 && down_vk == VK_FORMAT_R8G8B8A8_UNORM && down_steps == 1 && down_level == 0 && ev[2].op == 'U' && up_r[0].imageExtent.width == 2048 && ii.imageView != dummy_last && nred == 1);
+    assert(logged("texture 4096x2048 (1 levels, nvn format 0x44) read as a 3D image: none of its levels fits the device's 3D images of the decoded format (up to 2048x2048) within the 12 MB cap: its 3D copy is its level 0 (4096x2048) halved 1 times on the CPU from guest storage, decoded (2048x1024)", NULL));
+    refuse_fmt = 0;
+    //     the layer its view starts at: a 2D array's layer 1
+    vkimg_t *arr9 = image2d(4096, 4096, 1, 2ull * 4096 * 4096 * 4); arr9->layers = 2; arr9->vtype = VK_IMAGE_VIEW_TYPE_2D_ARRAY; arr9->target = NVN_TEXTURE_TARGET_2D_ARRAY;
+    use(arr9, NVN_TEXTURE_TARGET_2D_ARRAY); cur_tex.mem = guest; cur_tex.L.size = sizeof guest; static view_t v9; v9.set_layers = 1; v9.min_layer = 1; v9.nlayers = 1; cur_view = &v9; submission(); ii = bind3d_id(0, 10677); cur_view = NULL;
+    assert(arr9->as3d && down_layer == 1 && arr9->as3d->as3d_layer == 1 && ii.imageView != dummy_last);
+    //     what still has no copy, with the reason: no guest storage (case 7), the GPU's content, an integer format (no average a sampler reads), a depth texture
+    vkimg_t *gw9 = image2d(4096, 4096, 1, 4096ull * 4096 * 4); gw9->gpu_w = 1; use(gw9, NVN_TEXTURE_TARGET_2D); cur_tex.mem = guest; submission(); ii = bind3d(0);
+    assert(!gw9->as3d && gw9->as3d_no == 6 && ii.imageView == dummy_last && nred == 2);
+    vkimg_t *ui9 = image2d(4096, 4096, 1, 4096ull * 4096 * 4); ui9->nvn_format = 0x27; ui9->fmt = VK_FORMAT_R8G8B8A8_UINT; ui9->fmt2 = VK_FORMAT_UNDEFINED; use(ui9, NVN_TEXTURE_TARGET_2D); cur_tex.d.format = 0x27; cur_tex.mem = guest; submission(); ii = bind3d(0);
+    assert(!ui9->as3d && ui9->as3d_no == 7 && nred == 3 && strstr(last_log(), "(no 3D copy of it: larger than the device's 3D images or the 12 MB cap at each of its levels, and the CPU has no box filter for its format (integer, packed, or another host format))"));
+    vkimg_t *dp9 = depthimg(0x32, VK_FORMAT_D16_UNORM, 4096, 4096, 1, 32u << 20); use(dp9, NVN_TEXTURE_TARGET_2D); cur_tex.d.format = 0x32; cur_tex.mem = guest; submission(); ii = bind3d(0);
+    assert(!dp9->as3d && dp9->as3d_no == 1 && nred == 4 && strstr(last_log(), "and a depth texture (none is downscaled)"));
+    //     the CPU's read refused (its storage refused by the deswizzle): the dummy, tried again at the next read
+    down_refuse = 1; vkimg_t *rf9 = image2d(4096, 4096, 1, 4096ull * 4096 * 4); use(rf9, NVN_TEXTURE_TARGET_2D); cur_tex.mem = guest; submission(); ii = bind3d(0);
+    assert(rf9->as3d && ii.imageView == dummy_last && nred == 5 && strstr(last_log(), "it could not be downscaled on the CPU"));
+    down_refuse = 0; use(rf9, NVN_TEXTURE_TARGET_2D); cur_tex.mem = guest; submission(); ii = bind3d(0); assert(ii.imageView != dummy_last);
     int q8 = nquery; vkimg_t *big3 = image2d(2048, 1537, 1, (12u << 20) + 4096); use(big3, NVN_TEXTURE_TARGET_2D); submission(); ii = bind3d(0);
-    assert(!big3->as3d && big3->as3d_no == 1 && nquery == q8 && nred == 3 && strstr(last_log(), "(no 3D copy of it: its layer is over the 12 MB cap)"));
+    assert(!big3->as3d && big3->as3d_no == 6 && nquery == q8 + 1);   // (case 7's: no guest storage)
     //     an image that goes takes its shape copy with it
     VkImage qimg = sq2d->shp[4]->img; fi = nfreed_img; img_drop(sq2d); int gone = 0; for (int i = fi; i < nfreed_img; i++) gone |= freed_img[i] == qimg; assert(gone);
     //     and every shape's: the 3D texture's 2D and 1D copies both
@@ -527,6 +579,7 @@ int main(void) {
     img_drop(ca); img_drop(l1); img_drop(la); img_drop(rc); img_drop(bc); img_drop(bd); img_drop(r1); img_drop(ra); img_drop(p2); img_drop(pa); img_drop(pc); img_drop(dq); img_drop(nsq); img_drop(sq); img_drop(fr); img_drop(st3d);
     img_drop(dflt); img_drop(b2); img_drop(b1); img_drop(bd1);
     img_drop(wide); img_drop(tall); img_drop(w7); img_drop(b3); img_drop(b4); img_drop(one); img_drop(big2); img_drop(big3); img_drop(dw); img_drop(l4);
+    img_drop(cap2); img_drop(b5); img_drop(arr9); img_drop(gw9); img_drop(ui9); img_drop(dp9); img_drop(rf9);
     assert(!g_views.n); free(g_views.keys); free(g_views.vals);
     puts("3D copies of 1D, 2D and cube textures and arrays (from the first level the device's 3D images hold), and copies in another shape for 1D, 2D and cube bindings: made, copied, bound, copied again, freed, refused with the reason");
     return 0;
