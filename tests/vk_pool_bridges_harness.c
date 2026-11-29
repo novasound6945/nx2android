@@ -141,6 +141,7 @@ static PFN_vkVoidFunction p_vkGetInstanceProcAddr(VkInstance i, const char *n) {
 static uint64_t g_heap_lo, g_heap_hi, g_as_lo, g_as_hi, g_mod_lo, g_mod_hi, g_sparse_lo, g_sparse_hi;
 int dm_guest_readable(uint64_t a, size_t n) { return a >= g_heap_lo && a + n <= g_heap_hi ? 1 : 0; }
 int dm_guest_as_contains(uintptr_t a) { return a >= g_as_lo && a < g_as_hi; }
+void dm_guest_write_prepare(void *a, size_t n) { (void)a; (void)n; }   // (mtl_sub_copy's copy into a chunk with no buffer yet writes the game's memory: not reached here, whose pools are not mapped)
 const char *dm_module_at(uint64_t a, size_t n) { return a >= g_mod_lo && a + n <= g_mod_hi ? "main" : NULL; }
 const void *nvn_sparse_address_pool(uint64_t a, uint64_t n) { return a >= g_sparse_lo && a + n <= g_sparse_hi ? (const void *)(uintptr_t)1 : NULL; }
 static char g_seq[512]; static int g_nseq;

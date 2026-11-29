@@ -2059,10 +2059,35 @@ static void copy_red(const char *side, uint64_t src, uint64_t dst, uint64_t n, c
     if (k <= 8 || !(k & (k - 1))) LOG("[RED] [vk] buffer copy outside the memory pools (%#llx → %#llx, %llu bytes): its %s is %s; dropped (%llu so far)", (unsigned long long)src, (unsigned long long)dst,
                                       (unsigned long long)n, side, why, (unsigned long long)k);
 }
+// A copy or fill INTO a chunk of a pool that has no GPU buffer yet (a lazy chunk the host wrote into in the last second, which pool_back holds a second; or one that
+// could not be given one): no GPU work has used those bytes yet (draws over it were drawn with a zero buffer or skipped), so the copy's bytes go straight into the
+// game's memory by the CPU, in command order (after the GPU writes to the source are done), through dm_guest_write_prepare as the host's file reads do; the chunk's
+// buffer, made later over that memory, takes them over. Romance of the Three Kingdoms 8 Remake (1.0.1-9, Retroid Pocket 6) copied 1 KB, 1 KB and 4 KB from its heap
+// into such a chunk 13.7 s in, the copies were dropped ("its destination is in the memory pool …, its chunk … without a buffer (lazy, not given one yet)"), and the
+// strategy screen's 3D view stayed black
+static uint64_t g_cpudst_n, g_cpudst_bytes;
+static int copy_into_guest(uint64_t src, uint64_t dst, uint64_t n, int fill, uint32_t value, char *why, size_t wn) {
+    int dk = vk_buf_why(dst, n, why, wn, NULL);
+    if ((dk != BW_POOL && dk != BW_ACROSS) || n > CPU_COPY_MAX) return 0;
+    uint8_t *tmp = NULL;
+    if (!fill) {
+        VkBuffer xb; VkDeviceSize xo; int scpu = 1; char sw[384];
+        if (!vk_buf_at(src, n, &xb, &xo)) vk_buf_why(src, n, sw, sizeof sw, &scpu);
+        if (!scpu || !(tmp = malloc((size_t)n))) return 0;
+        vk_cpu_ready(src, n); vk_ubd_read(src, n, tmp);   // (the source as a GPU read sees it here: its GPU writes done, the uniform updates in flight applied)
+    }
+    dm_guest_write_prepare((void *)(uintptr_t)dst, (size_t)n);
+    if (fill) { uint32_t *d = (uint32_t *)(uintptr_t)dst; for (uint64_t i = 0; i < n / 4; i++) d[i] = value; }
+    else { memcpy((void *)(uintptr_t)dst, tmp, (size_t)n); free(tmp); }
+    uint64_t c = ++g_cpudst_n; g_cpudst_bytes += n;
+    if (c <= 8 || !(c & (c - 1))) LOG("[vk] buffer %s %#llx → %#llx, %llu bytes: its destination is %s; written into the game's memory by the CPU, which the chunk's buffer takes over when it is made (%llu so far, %.1f KB)",
+                                      fill ? "fill" : "copy", (unsigned long long)src, (unsigned long long)dst, (unsigned long long)n, why, (unsigned long long)c, g_cpudst_bytes / 1024.0);
+    return 1;
+}
 void mtl_sub_copy(uint64_t src, uint64_t dst, uint64_t n) {
     VkBuffer sb, db; VkDeviceSize so, dof; char why[384]; int cpu = 0;
     if (!n) return;
-    if (!vk_buf_at(dst, n, &db, &dof)) { vk_buf_why(dst, n, why, sizeof why, NULL); copy_red("destination", src, dst, n, why); return; }
+    if (!vk_buf_at(dst, n, &db, &dof)) { if (copy_into_guest(src, dst, n, 0, 0, why, sizeof why)) return; vk_buf_why(dst, n, why, sizeof why, NULL); copy_red("destination", src, dst, n, why); return; }
     if (!vk_buf_at(src, n, &sb, &so)) {
         int k = vk_buf_why(src, n, why, sizeof why, &cpu);
         if (!cpu || n > CPU_COPY_MAX) { if (cpu) snprintf(why + strlen(why), sizeof why - strlen(why), ", over the %d MB a copy is taken from the CPU's bytes", CPU_COPY_MAX >> 20); copy_red("source", src, dst, n, why); return; }
@@ -2081,7 +2106,7 @@ void mtl_sub_copy(uint64_t src, uint64_t dst, uint64_t n) {
 void mtl_sub_fill(uint64_t dst, uint64_t n, uint32_t value) {
     VkBuffer db; VkDeviceSize dof;
     if (!n) return;
-    if (!vk_buf_at(dst, n, &db, &dof)) { VKRED_ONCE(2, "buffer fill outside the memory pools"); return; }
+    if (!vk_buf_at(dst, n, &db, &dof)) { char why[384]; if (copy_into_guest(0, dst, n & ~3ull, 1, value, why, sizeof why)) return; VKRED_ONCE(2, "buffer fill outside the memory pools"); return; }
     vk_end_pass_land();
     VkCommandBuffer cb = vk_cmd(); vk_img_barrier_all(cb);
     vkCmdFillBuffer(cb, db, dof, n & ~3ull, value);
