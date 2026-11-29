@@ -842,8 +842,15 @@ static int cpu_content_tex(const tex_t *t, const vkfmt_t *f) {
     if (t->d.flags & ((DM_GAME_TEX_CPU_UNCACHED && guest_comp ? 0 : NVN_TEXTURE_FLAGS_COMPRESSIBLE) | NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_SPARSE)) return 0;
     int no_cpu = (t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) != 0;
     int initial_only = 0;
+    // Opt-in (DM_NVN_CPU_IMAGE3D_FIRST_USE=1): an uncompressed 3D IMAGE texture in storage the CPU can write whose bytes are not zero at its first use, with no GPU-written image over
+    // them, is CPU-written like a 3D texture without the flag (tracked: uploaded now, again when its pages change). ROMANCE OF THE THREE KINGDOMS 8 REMAKE's final colour pass
+    // grades through a 32x32x32 RGBA8 LUT with IMAGE set, in a CPU_UNCACHED | GPU_CACHED pool the CPU filled; as an image of zeros its whole 3D map graded to
+    // black behind the menus (Retroid Pocket 6, 1.0.1-13: the scene before that pass held light, the pass wrote 921,600 zero texels)
+    static int img3d = -1; if (img3d < 0) { const char *e = getenv("DM_NVN_CPU_IMAGE3D_FIRST_USE"); img3d = e && atoi(e) != 0; }
+    int image3d = img3d && !guest_comp && !no_cpu && t->d.target == 2 && (t->d.flags & NVN_TEXTURE_FLAGS_IMAGE) && !f->depth && !f->stencil;
+    if (image3d && cpu_storage_gpu_written(t)) return 0;
     // IMAGE (a render target or storage image) does not exclude a compressed texture: BC and ASTC are neither, so its bytes at first use are the CPU's.
-    if (!guest_comp && (t->d.flags & NVN_TEXTURE_FLAGS_IMAGE)) {
+    if (!guest_comp && !image3d && (t->d.flags & NVN_TEXTURE_FLAGS_IMAGE)) {
         if (!no_cpu || t->d.target != NVN_TEXTURE_TARGET_2D) return 0;
         // Luigi's Mansion 3 binds prefilled R8 and RGB9E5 atlases this way. Profiles
         // can seed these images once, without treating their storage as CPU-writable.
@@ -867,6 +874,8 @@ static int cpu_content_tex(const tex_t *t, const vkfmt_t *f) {
                             t->d.width, t->d.height, t->d.format, (const void *)t->pool, (unsigned long long)t->off);
         return TEX_CONTENT_INITIAL;
     }
+    if (image3d) { static int n3; if (n3++ < 8) VKLOG("texture %ux%ux%u nvn format %#x at %p (flags %#x, pool flags %#x): a 3D IMAGE texture the CPU filled before its first use: uploaded from its storage (DM_NVN_CPU_IMAGE3D_FIRST_USE)",
+                                                      t->d.width, t->d.height, t->d.depth, t->d.format, (const void *)t->mem, t->d.flags, t->pool->flags); }
     static int n; if (n++ < 8) VKLOG("texture %ux%ux%u nvn format %#x at %p (pool flags %#x): the CPU filled it before its first use: uploaded from its storage", t->d.width, t->d.height, t->d.depth, t->d.format, (const void *)t->mem, t->pool->flags);
     mtl_tex_cpu_written(t);
     return TEX_CONTENT_TRACKED;

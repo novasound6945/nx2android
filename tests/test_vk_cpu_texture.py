@@ -33,6 +33,7 @@ static void mtl_tex_cpu_written(const tex_t *t) { (void)t; marked++; }
 static const char *fixture_getenv(const char *name) {
     if (!strcmp(name, "DM_NVN_CPU_TEX2D_FIRST_USE")) return TEX2D_ON ? "1" : NULL;
     if (!strcmp(name, "DM_NVN_CPU_NO_ACCESS_IMAGE_FIRST_USE")) return IMAGE_ON ? "1" : NULL;
+    if (!strcmp(name, "DM_NVN_CPU_IMAGE3D_FIRST_USE")) return IMAGE3D_ON ? "1" : NULL;
     return NULL;
 }
 #define getenv fixture_getenv
@@ -58,6 +59,14 @@ int main(void) {
  memset(pixels,0,sizeof pixels); assert(cpu_content_tex(&t,&rgba)==TEX_CONTENT_NONE);
  pixels[63]=255; assert(cpu_content_tex(&t,&rgba)==image_content && marked==0);
  pool.flags=0; assert(cpu_content_tex(&t,&rgba)==TEX_CONTENT_NONE);
+ /* an uncompressed 3D IMAGE texture in storage the CPU can write: tracked at its first use only with DM_NVN_CPU_IMAGE3D_FIRST_USE, and never over a GPU-written image,
+    in a CPU_NO_ACCESS pool or with zero bytes */
+ t.d.target=2; marked=0;
+ assert(cpu_content_tex(&t,&rgba)==(IMAGE3D_ON ? TEX_CONTENT_TRACKED : TEX_CONTENT_NONE) && marked==IMAGE3D_ON);
+ written.off=16; g_by_key.vals[0]=&written; assert(cpu_content_tex(&t,&rgba)==TEX_CONTENT_NONE); g_by_key.vals[0]=0;
+ pool.flags=NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS; assert(cpu_content_tex(&t,&rgba)==TEX_CONTENT_NONE); pool.flags=0;
+ memset(pixels,0,sizeof pixels); assert(cpu_content_tex(&t,&rgba)==TEX_CONTENT_NONE); pixels[63]=255;
+ t.d.target=NVN_TEXTURE_TARGET_2D; marked=0;
  /* a BC format decoded on the CPU (compressed 0, dec 1) is still block-compressed in guest memory: it is uploaded
     on first use, and the CPU_NO_ACCESS gate above (about who may write the storage) does not apply to it */
  t.d.flags=NVN_TEXTURE_FLAGS_IMAGE; pool.flags=0; assert(cpu_content_tex(&t,&dec_bc)==1);
@@ -90,7 +99,8 @@ class CpuTexture(unittest.TestCase):
             for on in (0,1):
                 for uncached in (0,1):
                     for image in (0,1):
-                        exe=p/f'test{on}_{uncached}_{image}'
-                        subprocess.run(['cc','-std=c11',f'-DTEX2D_ON={on}',f'-DIMAGE_ON={image}',
-                                        f'-DDM_GAME_TEX_CPU_UNCACHED={uncached}',str(p/'test.c'),'-o',str(exe)],check=True)
-                        subprocess.run([str(exe)],check=True)
+                        for image3d in (0,1):
+                            exe=p/f'test{on}_{uncached}_{image}_{image3d}'
+                            subprocess.run(['cc','-std=c11',f'-DTEX2D_ON={on}',f'-DIMAGE_ON={image}',f'-DIMAGE3D_ON={image3d}',
+                                            f'-DDM_GAME_TEX_CPU_UNCACHED={uncached}',str(p/'test.c'),'-o',str(exe)],check=True)
+                            subprocess.run([str(exe)],check=True)
