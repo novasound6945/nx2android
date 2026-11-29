@@ -280,6 +280,7 @@ DM_TOUCH	int		profile	start	front_android.c	1 = this game is touch-only: it star
 DM_TOUCH_DOCKED	str		profile	start	hle_touch.c	touch in docked mode: "screen" = the screen's points, "pixels" = the game's pixels; unset = no touch when docked
 DM_TOUCH_HAPTICS	int		debug,ios	?	DmGamepad.m	
 DM_TOUCH_LOG	str		debug	?	hle_touch.c front_android.c	DM_TOUCH_LOG=1 also logs each gesture entry (up to 500 lines)
+DM_TOUCH_STATES	int		profile	start	hle_hid.c	GetTouchScreenStates hands back this many entries (1-16; unset = 1), the newest state repeated: Okami HD drops a held finger unless more than 8 history entries hold it
 DM_UDC_SELFTEST	str		debug,ios	?	nvn_mtl.m	
 DM_UE_DYNRES	str		profile	start	fork_ue_dynres.inc	this fork's: <main's build ID>:<min>,<max>,<throttle>:<lo>-<hi>: an Unreal Engine game's own dynamic resolution steered by the host: the hex offsets in main of the value pointers of r.DynamicRes.MinScreenPercentage, MaxScreenPercentage and ThrottlingMaxScreenPercentage, and the screen percentages to move between (steps of 5: down when the frames' GPU p90 over 30 presents passes 92% of the frame time, up after four such windows under 82% and not within 600 presents of a drop, a pause that doubles up to 7200 each time a rise is taken back within 900 presents)
 DM_UI_LANG	str		app	start	front_android.c	overlay UI language: unset follows the device locale (persist.sys.locale / ro.product.locale); any value starting with "z" ("zh", "zh-CN", "zh-TW") gives Chinese, anything else English. The Chinese strings are Simplified, so every zh* locale gets Simplified Chinese
@@ -297,6 +298,7 @@ DM_VK_COMPUTE_WARM_MAX	int		debug	?	gfx_vk_exec.c
 DM_VK_CPU_READY	bool		debug	?	gfx_vk_exec.c	
 DM_VK_CRUMBS	bool		debug	start	gfx_vk_exec.c	for a device lost (GPU hang): each pass end and dispatch writes its number into host-visible memory after a full barrier; when the device is lost the log names the last work the GPU finished and the passes after it, with their shaders. Slows the GPU
 DM_VK_DBG_DRAW	int		debug	live	gfx_vk_exec.c	bisection aids: skip command kinds; 1 no draw calls, 2 no vertex buffers, 4 no descriptor sets
+DM_VK_DEFER_CLEAR	bool	0	profile	live	gfx_vk_exec.c	opt-in (default 0): on 0-draw deferred clear passes, drop unmodified attachments (loadOp != CLEAR) and forward full-image cleared depth copies as vkCmdClearDepthStencilImage (saves two 1080p attachment load/store round trips per frame on The Great Ace Attorney Chronicles)
 DM_VK_DEVICE_FAULT	str		debug	start	gfx_vk_core.c	
 DM_VK_DQ_SPIN	bool		debug	start	gfx_vk_dq.c	the two-stage replay's threads wait for each other in sched_yield loops, as before they spun briefly and then slept (A/B)
 DM_VK_DRIVER	str		porter	start	gfx_vk_core.c	the Vulkan driver library in the APK (porter --vulkan-driver, e.g. Turnip)
@@ -304,6 +306,7 @@ DM_VK_DYN_UBO	bool		profile	start	gfx_vk_shader.c	no dynamic uniform-buffer offs
 DM_VK_FDZ	bool	1	profile	live	gfx_vk_exec.c	no fragment-depth variants: draws that test a depth buffer a fragment shader wrote through `gl_FragDepth` (in the last two presents) normally get a variant of their fragment shader that writes `gl_FragDepth = gl_FragCoord.z`, the same depth tested after the shader, out of Adreno's early culling, whi
 DM_VK_FENCE_SPLIT	int		profile	start	gfx_vk_exec_walker.inc	this fork's: a fence recorded in a command buffer signals for the GPU work before it, as on the console, not for the whole host submission that holds it: 1 a fence with no work of its submission before it takes the last submission's fence, 2 besides, the work before a fence becomes a submission of its own
 DM_VK_FLIPY	bool		debug	live	gfx_vk_exec.c	the old clip-space y convention (pictures flip)
+DM_VK_FMT_4444	bool	1	profile	start	gfx_vk_tex.c	1 = NVN RGBA4 textures (format 0x39) get VK_FORMAT_A4B4G4R4_UNORM_PACK16 where the device samples it, not the 16-bit table value (64033, not a format); Star Ocean First Departure R's UI text This fork turns it on by default (3c3a0d45); 0 turns it off
 DM_VK_FRONT	int		profile	start	gfx_vk_exec.c	the Vulkan front face for every draw: 0 clockwise, 1 counter-clockwise; 2 inverts the winding rule by the device's window origin (not the queue's; Disgaea 4 Return, Burnout Paradise)
 DM_VK_FRONT_INVERT	bool		profile	?	gfx_vk_exec.c	the name DM_VK_FRONT=2 had in data packs made before (Disgaea 4 Return's)
 DM_VK_FS_NOKILL	hex		profile	start	gfx_vk_shader.c	pixel shader keys whose discards are left out (comma-separated)
