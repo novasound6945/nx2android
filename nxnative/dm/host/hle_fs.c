@@ -735,11 +735,11 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
 }
 HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", Result, h_fs_ReadFile, size_t *out, uint64_t h, int64_t off, void *buf, size_t sz) {
     if (!h) { *out = 0; return RES_FAIL; }   // a file handle is an fd; 0 is stdin and never a file the game opened: the null handle the game keeps using after a failed open
-    size_t got = 0; int reprep = 0;
-    dm_guest_write_prepare(buf, sz);   // The destination may be a texture pool page write-protected by the graphics layer: a kernel write to a read-only page returns EFAULT instead of page-faulting, so unprotect and mark dirty first
+    size_t got = 0, sz0 = sz; int reprep = 0;   // (sz is cut below; the system-call write ends with the span it began with, sz0)
+    dm_guest_kwrite_begin(buf, sz);   // The destination may be a texture pool page write-protected by the graphics layer: a kernel write to a read-only page returns EFAULT instead of page-faulting, so unprotect and mark dirty first; until the end below the tracker also swaps no pages under the span (nvn_dirty.c host_writing)
 #if defined(__ANDROID__)
     if (zon() && ZF(h)) {   // a packed RomFS file: decompressed in user space, so a page protected again meanwhile faults into the tracker's handler as any guest write does
-        if (zf_read(ZF(h), (int)h, (uint64_t)off, buf, sz, &got)) { LOG("[RED] fs ReadFile: packed RomFS file fd %d at %#llx+%#zx could not be read or decompressed", (int)h, (long long)off, sz); errno = EIO; return err_res("packed read", "fd"); }
+        if (zf_read(ZF(h), (int)h, (uint64_t)off, buf, sz, &got)) { LOG("[RED] fs ReadFile: packed RomFS file fd %d at %#llx+%#zx could not be read or decompressed", (int)h, (long long)off, sz); errno = EIO; dm_guest_kwrite_end(buf, sz0); return err_res("packed read", "fd"); }
         sz = got;   // the loop below does nothing more
     }
 #endif
@@ -758,10 +758,11 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", 
                 kern_return_t kr = vm_region_64(mach_task_self(), &ra, &rs, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&vi, &cnt, &obj);
                 LOG("[RED] fs ReadFile into %p+%#zx failed at +%#zx (EFAULT): VM region %#lx+%#lx protection %d%s", buf, sz, got, (unsigned long)ra, (unsigned long)rs, kr == KERN_SUCCESS ? vi.protection : -1, kr == KERN_SUCCESS ? "" : " (none)");
                 errno = e; }
-            return err_res("pread", "fd"); }
+            dm_guest_kwrite_end(buf, sz0); return err_res("pread", "fd"); }
         if (r == 0) break;
         got += r;
     }
+    dm_guest_kwrite_end(buf, sz0);
     off -= fspk_base;   // RomFS pack: the file's offset again, for the logs below
     *out = got;
     if (g_fslog) { pthread_mutex_lock(&g_fslog_lock);

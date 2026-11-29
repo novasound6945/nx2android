@@ -11,6 +11,8 @@ struct dm_flags g_flag; uint64_t g_t0_ns;
 uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC); }
 void dm_prof_add(int id, uint64_t ns, uint64_t b) { (void)id; (void)ns; (void)b; }
 void dm_guest_write_prepare(void *a, size_t n) { (void)a; (void)n; }
+void dm_guest_kwrite_begin(void *a, size_t n) { (void)a; (void)n; }
+void dm_guest_kwrite_end(void *a, size_t n) { (void)a; (void)n; }
 extern int g_nfail;
 static int fail_write, write_calls;
 static ssize_t fake_pwrite(int fd, const void *buf, size_t n, off_t off) {

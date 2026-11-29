@@ -13,6 +13,7 @@
 #include <stdatomic.h>
 #include <time.h>
 #include <fcntl.h>
+#include <errno.h>
 #include <pthread.h>
 
 static _Atomic uint64_t g_watch_last_ns;
@@ -158,6 +159,16 @@ void dm_guest_write_prep_register(void (*fn)(void *addr, size_t len)) {
 }
 // Called before the host itself writes guest memory (read() straight into a guest buffer, etc.): for a system call a write-protected page does not trigger a page fault but returns EFAULT
 void dm_guest_write_prepare(void *addr, size_t len) { for (int i = 0; i < g_nwrite_prep; i++) g_write_prep[i](addr, len); }
+// A system call writing into guest memory gets EFAULT, not a page fault, on a page made read-only under it, so the hooks hear of it before its pages are prepared
+// (nvn_dirty.c relies on that order) and again once it has returned. end keeps errno: the caller's error path reads it after
+static void (*g_kwrite[MAX_FAULT_HOOK])(void *addr, size_t len, int begin);
+static int g_nkwrite;
+void dm_guest_kwrite_register(void (*fn)(void *addr, size_t len, int begin)) {
+    if (g_nkwrite >= MAX_FAULT_HOOK) die("too many host system-call write hooks");
+    g_kwrite[g_nkwrite++] = fn;
+}
+void dm_guest_kwrite_begin(void *addr, size_t len) { for (int i = 0; i < g_nkwrite; i++) g_kwrite[i](addr, len, 1); dm_guest_write_prepare(addr, len); }
+void dm_guest_kwrite_end(void *addr, size_t len) { int e = errno; for (int i = 0; i < g_nkwrite; i++) g_kwrite[i](addr, len, 0); errno = e; }
 
 // The diagnostics module (the probes in diag.c) and the thread state dump (hle_thread.c) each register themselves here: a unit test that links only this file does not depend on them
 static int (*g_trap_hook)(ucontext_t *uc);

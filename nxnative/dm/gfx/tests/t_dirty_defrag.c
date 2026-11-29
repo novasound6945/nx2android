@@ -5,6 +5,7 @@
 //   nothing mapped (1)     no protection changes, no mprotect call, every state as before (a pool not whole host pages: its range is rounded up, remap cannot take it)
 //   a part mapped (-1)     as after a success: the writable runs it made read-only are writable again
 //   restore fails          a run mprotect cannot make writable again stays read-only and is PROT (its next write is let through), never NONE and read-only
+//   a system call writing  a file read into the range in flight (dm_guest_kwrite_begin): nothing done, no mprotect, every state as before; done once it has returned
 #define mprotect t_mprotect
 #include "../nvn/nvn_dirty.c"
 #undef mprotect
@@ -16,6 +17,7 @@ int mprotect(void *, size_t, int);
 // the hooks nvn_dirty_add_range registers (host/crash.c in the game; host writes are let in by calling prep_write below)
 void dm_fault_hook_register(int (*fn)(void *addr, int is_write, void *uc)) { (void)fn; }
 void dm_guest_write_prep_register(void (*fn)(void *addr, size_t len)) { (void)fn; }
+void dm_guest_kwrite_register(void (*fn)(void *addr, size_t len, int begin)) { (void)fn; }   // (a system call's write is begun and ended by calling kwrite below)
 
 static int g_fail, g_t_mp, g_mp_fail_rw;
 #define EXPECT(name, want, got) do { \
@@ -37,7 +39,7 @@ static int writable(int p) {   // a host write into page p works
 }
 static void setup(void) {   // the range's page 1 protected, the others writable, and fragmented enough for nvn_dirty_defrag to take it
     nvn_dirty_release(g_mem, 4 * g_pg); nvn_dirty_protect(g_mem + g_pg, g_pg);
-    range_t *r = find_span((uintptr_t)g_mem, 4 * g_pg); atomic_store(&r->nmp, DEFRAG_MP); atomic_store(&r->prep, 0);
+    range_t *r = find_span((uintptr_t)g_mem, 4 * g_pg); atomic_store(&r->nmp, DEFRAG_MP);
 }
 static int state(int p) { return atomic_load(&find_span((uintptr_t)g_mem, 4 * g_pg)->state[p]); }
 // every page's state matches its protection: NONE and writable, or PROT (and then not written through by a host write without prep_write)
@@ -77,6 +79,15 @@ int main(void) {
     check("restore fails", all_prot);
     prep_write(g_mem, 4 * g_pg);   // a host write into them (as a fault would) is let through
     EXPECT("restore fails: a host write afterwards is let through", 1, writable(0) && writable(3) && state(0) == PG_NONE);
+
+    setup(); g_remap_rc = 0; g_remap_pages = 4; g_t_mp = 0;
+    kwrite(g_mem + 2 * g_pg + 16, 32, 1);   // a file read into page 2, in flight
+    EXPECT("a system call writing: ranges done", 0, nvn_dirty_defrag(remap));
+    EXPECT("a system call writing: mprotect calls", 0, g_t_mp);
+    check("a system call writing", one_prot);
+    kwrite(g_mem + 2 * g_pg + 16, 32, 0);
+    EXPECT("its system call returned: ranges done", 1, nvn_dirty_defrag(remap));
+    check("its system call returned", one_prot);
 
     printf("t_dirty_defrag: %s\n", g_fail ? "FAILED" : "all passed"); return g_fail != 0;
 }

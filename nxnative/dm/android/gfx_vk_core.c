@@ -733,7 +733,7 @@ static int zc_fill(void *at, size_t n, size_t off, void *ctx) {
     return 0;
 }
 // lazy: the game runs on, so the pages are replaced under the dirty-page tracker (nvn_dirty_swap: no write lost, 16 MB at a time; 1 = it does not hold them, nothing done;
-// 2 = the host wrote into them lately, try later) and mapped read-only for it. done: the bytes from mem now on the buffer's pages, also when it failed part way (a later slice).
+// 2 = a system call is writing into them now, try later) and mapped read-only for it. done: the bytes from mem now on the buffer's pages, also when it failed part way (a later slice).
 // A pool of one slice is swapped whole or not at all, so a slab's slot (SLAB_POOL_MAX) is never left half mapped when it goes back to its slab
 static int zc_place(void *mem, size_t len, zcfill_t *f, int lazy, size_t *done) {
     f->prot = lazy ? PROT_READ : PROT_READ | PROT_WRITE;
@@ -770,7 +770,7 @@ static uint64_t zc_unplace(uint8_t *mem, uint64_t n, int lazy, const zcin_t *in)
 }
 // Zero copy: the pages of [mem, mem+size) become an AHardwareBuffer's, imported as a VkBuffer (a slab's slot for a small pool, or a kept buffer of a freed pool of that size).
 // lazy: a pool given its buffer when the GPU first uses it (pool_back). 0 on success; 1: lazy, and the dirty-page tracker does not hold the pages (nothing done); 2: lazy, and
-// the host wrote into them lately (nothing done, try later). On a failure p->left is the bytes from mem still on a dropped buffer's pages (zc_unplace). in: the pools
+// a system call is writing into them now (nothing done, try later). On a failure p->left is the bytes from mem still on a dropped buffer's pages (zc_unplace). in: the pools
 // inside a lazy one, whose pages stay their own (pool_back; NULL: none); such a pool takes no slab's slot, which would go back to its slab half mapped if a piece failed
 static int pool_zero_copy(vkpool_t *p, uint8_t *mem, uint64_t size, int lazy, const zcin_t *in) {
     slab_t *sl; uint32_t si; size_t done = 0;
@@ -1082,12 +1082,22 @@ static void pool_add_one(const void *mem, uint64_t size, uint64_t base, uint64_t
 // A lazy pool given its buffer, the first time vk_pool_of finds it. serial: the pool's, read with the entry under the read lock. The buffer is made with g_lazy_mu held and the
 // entry's own lock free (lookups go on), and put in under the write lock, as pool_add_one does. A failed try is made again a second later, up to LAZY_TRIES in all (an
 // allocation refused under memory pressure may pass later); meanwhile, and after the last, the pool has no buffer, and the draws that use it are drawn with a zero buffer
-// or skipped ([RED] lines). A pool the host wrote into in the last second (nvn_dirty_swap's 2: a file read may still be writing into it) is tried again a second later
-// without counting as a failed try. → 0: backed; 1: the entry holds another pool now (look again); -1: no buffer
-enum { LAZY_TRIES = 8 };
+// or skipped ([RED] lines). A pool a system call is writing into now (nvn_dirty_swap's 2: a file read into it, hle_fs.c ReadFile) is waited for here: asked again every
+// millisecond (nvn_dirty_quiet, so no buffer is taken while it waits) for up to LAZY_WAIT_MS, then tried once more, as a read is over in milliseconds; one still being
+// written then is tried again LAZY_AGAIN_MS later, not counted as a failed try. ROMANCE OF THE THREE KINGDOMS 8 REMAKE reads files into its 1.5 GB pool as its strategy
+// screen opens, and with a try put off a second at a time (when any host write into the pool in the last second counted) its chunks went without their buffers twice in
+// a row: about 2 s of draws without their vertex and index buffers. The wait holds g_lazy_mu, not g_pool_mu (lookups go on), and cannot deadlock: a ReadFile thread
+// never takes g_lazy_mu, and between its begin and end it waits only on BUSY pages (its prep_write), which no one holds while waiting on g_lazy_mu (the swaps that take
+// them run under it, here; nvn_dirty_defrag's remap takes g_nest_mu and g_pool_mu, which come after g_lazy_mu in the lock order). A pool made over a lazy one or one
+// removed (pool_add_one, mtl_pool_del) waits for it, LAZY_WAIT_MS at most. → 0: backed; 1: the entry holds another pool now (look again); -1: no buffer
+enum { LAZY_TRIES = 8, LAZY_WAIT_MS = 250, LAZY_AGAIN_MS = 50 };
+// A pool waits once: one whose read outlasted LAZY_WAIT_MS is tried again every LAZY_AGAIN_MS without waiting, or a long read into it would hold the replay thread
+// LAZY_WAIT_MS of every LAZY_AGAIN_MS + LAZY_WAIT_MS until it ends. The serials of the last pools that waited, under g_lazy_mu (a pool is backed once, so a few do)
+static uint64_t g_lazy_waited[16]; static unsigned g_nlazy_waited;
+static int lazy_waited(uint64_t serial) { for (int i = 0; i < 16; i++) if (g_lazy_waited[i] == serial) return 1; return 0; }
 static int pair_cmp(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return x < y ? -1 : x > y; }
 static int pool_back(vkpool_t *p, uint64_t serial) {
-    uint64_t t0 = pool_ns(), lo = 0, size = 0; int rc, said = 0, gave_up = 0;
+    uint64_t t0 = pool_ns(), lo = 0, size = 0, waited = 0; int rc, said = 0, gave_up = 0;
     pthread_mutex_lock(&g_lazy_mu);
     // still that pool: a removed last entry keeps its old contents (serial included) and pool_add_one may fill it, so the index is checked too, under the read lock;
     // with g_lazy_mu held no entry is removed or moved, and new ones go after it
@@ -1111,6 +1121,14 @@ static int pool_back(vkpool_t *p, uint64_t serial) {
     if (st == 1) {
         vkpool_t q; memset(&q, 0, sizeof q); zcin_t in = {inr, inn};
         rc = pool_zero_copy(&q, (uint8_t *)(uintptr_t)lo, size, 1, &in);
+        if (rc == 2 && !lazy_waited(serial)) {   // a system call is writing into it now: waited for, then once more (left: the longer of the two tries')
+            g_lazy_waited[g_nlazy_waited++ % 16] = serial;
+            uint64_t w0 = pool_ns(), left = q.left;
+            while (pool_ns() - w0 < LAZY_WAIT_MS * 1000000ull && nvn_dirty_quiet((void *)(uintptr_t)lo, size) == 2) { struct timespec ms = {0, 1000000}; nanosleep(&ms, NULL); }
+            waited = pool_ns() - w0; memset(&q, 0, sizeof q);
+            rc = pool_zero_copy(&q, (uint8_t *)(uintptr_t)lo, size, 1, &in);
+            if (q.left < left) q.left = left;
+        }
         if (inn && !rc) { static int n; if (n++ < 8) VKLOG("memory pool %#llx +%#llx: given its buffer around the %d pools inside it", (unsigned long long)lo, (unsigned long long)size, inn); }
         pthread_rwlock_wrlock(&g_pool_mu);
         if (!rc) {   // (the whole pool on the new buffer: pages an earlier try left on a dropped one included)
@@ -1119,13 +1137,13 @@ static int pool_back(vkpool_t *p, uint64_t serial) {
             __atomic_fetch_add(&g_pool_gen, 1, __ATOMIC_RELEASE);   // a descriptor set memo built with vk_zero_buffer() for it is not reused (set_memo_get keys on vk_pool_gen)
         } else {
             if (q.left > p->left) p->left = q.left;   // from mem, so the longest covers the others
-            if (rc == 2) p->lazy_at = pool_ns() + 1000000000ull;   // written by the host lately: later, and not a failed try
+            if (rc == 2) p->lazy_at = pool_ns() + LAZY_AGAIN_MS * 1000000ull;   // still being written after the wait: soon, and not a failed try
             else { gave_up = rc == 1 || ++p->lazy_n >= LAZY_TRIES; p->lazy_at = pool_ns() + 1000000000ull; if (gave_up) __atomic_store_n(&p->lazy, 2, __ATOMIC_RELEASE); }   // (1: the tracker will not hold it later either)
         }
         uint32_t tries = p->lazy_n;
         pthread_rwlock_unlock(&g_pool_mu);
-        if (rc == 2) { static uint64_t n; uint64_t k = ++n; if (k <= 8 || !(k & (k - 1))) VKLOG("memory pool %#llx +%#llx: the host wrote into it in the last second, so its buffer is made a second later (drawn with a zero buffer or skipped meanwhile; %llu so far)",
-                                                                                      (unsigned long long)lo, (unsigned long long)size, (unsigned long long)k); rc = -1; }
+        if (rc == 2) { static uint64_t n; uint64_t k = ++n; if (k <= 8 || !(k & (k - 1))) VKLOG("memory pool %#llx +%#llx: a system call (a file read) is writing into it now, still after %.0f ms, so its buffer is made %d ms later (drawn with a zero buffer or skipped meanwhile; %llu so far)",
+                                                                                      (unsigned long long)lo, (unsigned long long)size, waited / 1e6, LAZY_AGAIN_MS, (unsigned long long)k); rc = -1; }
         else if (rc) { static int n; if (n++ < 8 || gave_up) said = rc; rc = -1; if (said) VKLOG("[RED] memory pool %#llx +%#llx: no buffer when the GPU first used it (%d%s), try %u; %s", (unsigned long long)lo,
                   (unsigned long long)size, said, said == 1 ? ": the dirty-page tracker does not hold its pages" : "", tries ? tries : 1, gave_up ? "no more tries: draws that use it are drawn with a zero buffer or skipped" :
                   "tried again in a second, its draws drawn with a zero buffer or skipped meanwhile"); }
@@ -1135,7 +1153,8 @@ static int pool_back(vkpool_t *p, uint64_t serial) {
     free(inr);
     if (st == 1 && !rc) {
         uint64_t ns = pool_ns() - t0; pool_note(2, size, ns);
-        static int nlog; if (ns >= 16000000ull && nlog++ < 32) VKLOG("memory pool %#llx +%#llx: its buffer took %.1f ms when the GPU first used it", (unsigned long long)lo, (unsigned long long)size, ns / 1e6);
+        static int nlog; if (ns >= 16000000ull && nlog++ < 32) { char w[64] = ""; if (waited) snprintf(w, sizeof w, " (%.1f ms of it waiting for a file read into it)", waited / 1e6);
+            VKLOG("memory pool %#llx +%#llx: its buffer took %.1f ms when the GPU first used it%s", (unsigned long long)lo, (unsigned long long)size, ns / 1e6, w); }
     }
     return rc;
 }
@@ -2059,7 +2078,7 @@ static void copy_red(const char *side, uint64_t src, uint64_t dst, uint64_t n, c
     if (k <= 8 || !(k & (k - 1))) LOG("[RED] [vk] buffer copy outside the memory pools (%#llx → %#llx, %llu bytes): its %s is %s; dropped (%llu so far)", (unsigned long long)src, (unsigned long long)dst,
                                       (unsigned long long)n, side, why, (unsigned long long)k);
 }
-// A copy or fill INTO a chunk of a pool that has no GPU buffer yet (a lazy chunk the host wrote into in the last second, which pool_back holds a second; or one that
+// A copy or fill INTO a chunk of a pool that has no GPU buffer yet (a lazy chunk a file read was still writing into, which pool_back puts off; or one that
 // could not be given one): no GPU work has used those bytes yet (draws over it were drawn with a zero buffer or skipped), so the copy's bytes go straight into the
 // game's memory by the CPU, in command order (after the GPU writes to the source are done), through dm_guest_write_prepare as the host's file reads do; the chunk's
 // buffer, made later over that memory, takes them over. Romance of the Three Kingdoms 8 Remake (1.0.1-9, Retroid Pocket 6) copied 1 KB, 1 KB and 4 KB from its heap

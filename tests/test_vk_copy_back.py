@@ -88,6 +88,7 @@ static int (*fault_hook)(void *, int, void *);
 static void (*write_hook)(void *, size_t);
 static void dm_fault_hook_register(int (*fn)(void *, int, void *)) { fault_hook = fn; }
 static void dm_guest_write_prep_register(void (*fn)(void *, size_t)) { write_hook = fn; }
+static void dm_guest_kwrite_register(void (*fn)(void *, size_t, int)) { (void)fn; }   // (no system-call writes here)
 void dm_guest_write_prepare(void *a, size_t n) { if (write_hook) write_hook(a, n); }
 static int fail_unprotect;
 static int checked_mprotect(void *a, size_t n, int prot) {

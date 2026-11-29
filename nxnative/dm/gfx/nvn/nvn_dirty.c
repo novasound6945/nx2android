@@ -30,9 +30,8 @@ enum { BLK_SHIFT = 10, BLK = 1 << BLK_SHIFT, NBLK = 256, MAX_RANGE = BLK * NBLK 
 // span: per page, 1 + the first page of the nvn_dirty_protect call that protected it (one texture's storage); 0 when not protected by one
 // last: the highest generation of any page of the range (a check of a range nothing was written in since its stamp scans no page)
 // nmp: this module's mprotect calls on the range since it was registered or defragmented (nvn_dirty_defrag)
-// prep: when the host last made pages of the range writable for a write of its own (prep_write; mach time)
 // id: the registration's number (g_adds_total), set and read under g_slot_mu: nvn_dirty_swap lets the mutex go between slices and tells its range from a pool that took the slot since
-typedef struct { uintptr_t base, end, mem; _Atomic uint8_t *state; _Atomic uint64_t *gen; _Atomic uint32_t *span; size_t cap; _Atomic int live; _Atomic uint32_t nmp; _Atomic uint64_t prep; _Atomic uint64_t last; uint64_t id; } range_t;
+typedef struct { uintptr_t base, end, mem; _Atomic uint8_t *state; _Atomic uint64_t *gen; _Atomic uint32_t *span; size_t cap; _Atomic int live; _Atomic uint32_t nmp; _Atomic uint64_t last; uint64_t id; } range_t;
 static _Atomic(range_t *) g_blk[NBLK];
 static inline range_t *rg(int i) { return &atomic_load_explicit(&g_blk[i >> BLK_SHIFT], memory_order_acquire)[i & (BLK - 1)]; }
 static _Atomic int g_nr;
@@ -143,7 +142,6 @@ static void release_range(const void *addr, size_t len, _Atomic uint64_t *count)
         range_t *r = rg(i);
         if (!live_at(i) || e <= r->base || a >= r->end) continue;
         uintptr_t lo = a > r->base ? a : r->base, hi = e < r->end ? e : r->end;
-        if (count == &g_preps) atomic_store(&r->prep, mach_absolute_time());
         release_pages(r, (lo - r->base) >> g_shift, (hi - 1 - r->base) >> g_shift, count);
     }
 }
@@ -153,6 +151,41 @@ static void prep_write(void *addr, size_t len) { release_range(addr, len, &g_pre
 // would grow with every place the player has seen
 void nvn_dirty_release(const void *addr, size_t len) { if (len) release_range(addr, len, &g_released); }
 uint64_t nvn_dirty_released(void) { return atomic_load(&g_released); }
+// System calls writing into guest memory now: [a, e) of each between dm_guest_kwrite_begin and _end (hle_fs.c ReadFile's pread), which nvn_dirty_swap and
+// nvn_dirty_defrag leave alone. A system call gets EFAULT, not a page fault, on a page made read-only under it (Xenoblade Chronicles 3 then inflated a short read and
+// crashed in zlib); the host's plain CPU writes after prep_write are safe, as they fault into on_fault, which waits on BUSY pages. This used to be a time: a range the
+// host had prepared a write into anywhere in the last second was left alone, and a range is a whole pool's registration. ROMANCE OF THE THREE KINGDOMS 8 REMAKE reads
+// its files into a 1.5 GB pool, so each lazy 128 MB chunk of it was put off a second at a time (gfx_vk_core.c pool_back) whatever part of the pool was read: about 2 s
+// of draws without their vertex and index buffers as its strategy screen opened.
+// Why the table is enough: a writer puts its span in (g_kw_mu) BEFORE it prepares the pages, and nvn_dirty_swap looks AFTER the slice's pages are BUSY in every live
+// range over them (nvn_dirty_defrag after its range's are). A writer put in before the look is seen, and its entry stays until its system call has returned. One put
+// in after the look prepares after the pages went BUSY: release_pages finds them BUSY and waits (release_page, busy_wait) until the swap stores each page's final state,
+// which it does only after the slice's last mprotect; a page left NONE is then writable, and a PROT one it makes writable itself, so its system call meets no page made
+// read-only under it. That wait gives up after BUSY_WAIT_MS, as every wait on a BUSY page does (a slice is a 16 MB copy); the read then sees EFAULT and h_fs_ReadFile
+// prepares again.
+// KW_MAX writes at once; one that finds the table full is counted in g_kw_over, and while any is counted every span is being written. An end takes out an entry of its
+// exact span, else one count: of two writes of one span, whichever ends first takes the entry and the other the count, so one of them stays while either is in flight.
+// The count never goes below 0: an end whose begin came before the hook was registered (a read in flight at the first pool) finds nothing. Not on the fault path
+enum { KW_MAX = 64 };
+static struct { uintptr_t a, e; } g_kw[KW_MAX];
+static int g_nkw, g_kw_over;
+static pthread_mutex_t g_kw_mu = PTHREAD_MUTEX_INITIALIZER;
+static void kwrite(void *addr, size_t len, int begin) {
+    uintptr_t a = (uintptr_t)addr, e = a + len;
+    if (!len) return;
+    pthread_mutex_lock(&g_kw_mu);
+    if (begin) { if (g_nkw < KW_MAX) { g_kw[g_nkw].a = a; g_kw[g_nkw++].e = e; } else g_kw_over++; }
+    else { int i = 0; while (i < g_nkw && (g_kw[i].a != a || g_kw[i].e != e)) i++;
+        if (i < g_nkw) g_kw[i] = g_kw[--g_nkw]; else if (g_kw_over) g_kw_over--; }
+    pthread_mutex_unlock(&g_kw_mu);
+}
+static int host_writing(uintptr_t a, uintptr_t e) {   // 1: a system call is writing into [a, e) now (or one that did not fit in the table is writing anywhere)
+    pthread_mutex_lock(&g_kw_mu);
+    int w = g_kw_over > 0;
+    for (int i = 0; i < g_nkw && !w; i++) w = g_kw[i].a < e && g_kw[i].e > a;
+    pthread_mutex_unlock(&g_kw_mu);
+    return w;
+}
 // Defragmenting: the pools' pages are a dma-buf's (gfx_vk_core.c zero copy), and the kernel never merges such mappings again, so every protect or unprotect boundary
 // ever made stayed a mapping of its own whatever the protection was now (Xenoblade Chronicles 3: 10,600 read-only mappings with 475 runs of pages protected, 43,000 in
 // all after 25 minutes of walking, toward the kernel's limit of 65,530). A range with more than DEFRAG_MP mprotect calls since the last time is mapped again in one piece:
@@ -163,15 +196,14 @@ uint64_t nvn_dirty_released(void) { return atomic_load(&g_released); }
 // part read-only: the runs that were writable are then made writable again as after a success. A run that cannot be made writable again (mprotect fails, likely
 // for the same reason the remap did: the mapping limit) stays read-only and is kept as protected (its next write faults and is let through), as nvn_dirty_swap does,
 // so a page whose state is NONE is never read-only.
-// A range the host prepared a write into in the last DEFRAG_QUIET_MS is left for later: the host's own writes (a file read into a pool, which the game does for its
-// streaming) are system calls the kernel fails with EFAULT on a page made read-only under them; Xenoblade Chronicles 3 then inflated a short read and crashed in zlib
-enum { DEFRAG_MP = 4000, DEFRAG_QUIET_MS = 1000 };
-static int written_lately(range_t *r) { return (mach_absolute_time() - atomic_load(&r->prep)) * g_tb.numer / g_tb.denom < (uint64_t)DEFRAG_QUIET_MS * 1000000ull; }
+// A range a system call is writing into now (host_writing: a file read into a pool, which the game does for its streaming) is left for later, asked again once every
+// page is BUSY, as nvn_dirty_swap does: a read that began between the first look and the BUSY pages would meet the remap's read-only pages
+enum { DEFRAG_MP = 4000 };
 int nvn_dirty_defrag(int (*remap)(void *mem, size_t len)) {
     int done = 0, n = atomic_load(&g_nr);
     for (int i = 0; i < n; i++) {
         range_t *r = rg(i); if (!live_at(i) || atomic_load(&r->nmp) < DEFRAG_MP || r->mem != r->base) continue;   // a pool starting mid-page shares that page: left alone
-        if (written_lately(r)) continue;
+        if (host_writing(r->base, r->end)) continue;   // (spares the pages' BUSY round)
         size_t np = (r->end - r->base) >> g_shift;
         uint8_t *was = malloc(np); if (!was) continue;
         for (size_t p = 0; p < np; p++) {   // every page BUSY; was = its state before
@@ -179,6 +211,7 @@ int nvn_dirty_defrag(int (*remap)(void *mem, size_t len)) {
                 if (st == PG_BUSY) { if (!busy_wait(r, p)) break; continue; }
                 if (atomic_compare_exchange_strong(&r->state[p], &st, PG_BUSY)) { was[p] = st; break; } }
         }
+        if (host_writing(r->base, r->end)) { for (size_t p = 0; p < np; p++) atomic_store(&r->state[p], was[p]); free(was); continue; }   // as it was, tried at the next sweep
         int rm = remap((void *)r->base, r->end - r->base), ok = rm == 0;
         if (rm > 0) { for (size_t p = 0; p < np; p++) atomic_store(&r->state[p], was[p]); free(was); atomic_store(&r->nmp, 0); continue; }   // nothing mapped: as it was
         for (size_t p = 0; p < np; ) {   // the pages that were writable, a run at a time (also after a remap that failed after it mapped a part read-only)
@@ -202,9 +235,10 @@ int nvn_dirty_defrag(int (*remap)(void *mem, size_t len)) {
 // BUSY page is the module's to let through), and the protected pages keep their protection; a run that cannot be made writable again stays read-only as protected (its next
 // write faults and is let through as any other), so a page whose state is NONE is never read-only. A slice at a time, so a page stays BUSY for one slice's copy, not the
 // span's: every wait on a BUSY page gives up after BUSY_WAIT_MS, and a game write that gives up is reported as a crash.
-// A range the host prepared a write into in the last DEFRAG_QUIET_MS is left for later, as in nvn_dirty_defrag: a system call that prepared its pages before they went BUSY
-// may still be writing, and fails with EFAULT on a page made read-only under it. Checked with the slice's pages BUSY: a prep_write after that waits for them (release_pages).
-// → 0; 2 when the host wrote into the range lately (try later); fill's error, or -1 (a page stayed BUSY past BUSY_WAIT_MS, mprotect failed, the span is not whole host pages);
+// A slice a system call is writing into now is left for later, as in nvn_dirty_defrag: a system call that prepared its pages before they went BUSY may still be writing,
+// and fails with EFAULT on a page made read-only under it. Asked of the slice (host_writing), not of the whole range, with the slice's pages BUSY: a system call that
+// begins after that waits for them in its prep_write (see host_writing for why that is enough).
+// → 0; 2 when a system call is writing into a slice now (try later; done: the slices before it); fill's error, or -1 (a page stayed BUSY past BUSY_WAIT_MS, mprotect failed, the span is not whole host pages);
 // 1 when no registered range holds the span (nothing done), or the range was retired between two slices. done (may be NULL): the bytes from mem whose slices were swapped
 // before it stopped, which keep the new pages (a caller that drops them maps those slices back first: gfx_vk_core.c zc_unplace, whose put-back of a retired range finds
 // none and leaves them to mtl_pool_del's copy_back through vkpool_t left)
@@ -212,7 +246,7 @@ int nvn_dirty_defrag(int (*remap)(void *mem, size_t len)) {
 // (seedds/nxnative af616f54). Looked up without it, a retirement (hle_nvn.c: nvn_dirty_remove_range, then mtl_pool_del, which waits on g_lazy_mu while pool_back swaps)
 // could finish between the lookup and BUSY: its prep_write made the pages writable and live went 0, and the swap then made the retired pool's pages read-only with no live
 // range to let a write through (a game write faulted with no owner, a host read() into them failed with EFAULT), or worked from another pool's base and state array once
-// that pool took the slot (its prep reset, so no "written lately" stopped it); and the range of a second lookup after nvn_dirty_quiet's was used unchecked, NULL once a
+// that pool took the slot (its write stamp reset, so no "written lately" stopped it); and the range of a second lookup after nvn_dirty_quiet's was used unchecked, NULL once a
 // retirement fell between the two. The mutex is let go before mprotect and fill: a retirement during the
 // copy waits in its prep_write on the BUSY pages, which are given back without the mutex, so nothing holds it while it waits on the swap. The waits on BUSY pages with it
 // held are on the fault and host pre-write paths, which take no lock. Between slices the range is checked again (live, and the same registration: id)
@@ -224,17 +258,16 @@ int nvn_dirty_defrag(int (*remap)(void *mem, size_t len)) {
 // to that storage went into the old page after the copy and was lost when fill mapped the new one over it. Now a page stays read-only when any range over it had it
 // protected, and each range gets its own state back (stamped where the page is writable again)
 enum { SWAP_SLICE = 16 << 20 };
-// nvn_dirty_swap's answer before it touches a page: 0 = a registered range holds the span and the host has prepared no write into it in the last DEFRAG_QUIET_MS (go
-// ahead); 1 = no registered range holds it; 2 = the host wrote into it lately (try later); -1 = not whole host pages. gfx_vk_core.c asks before it takes a buffer for a
-// lazy pool, so a pool the host keeps writing into costs no allocation each time it is tried again. With g_slot_mu held, so the prep read is the range's that was found
-// (a retirement in between could hand the slot to another pool). Ranges inside ranges need nothing more here: a host write stamps prep in every live range it
-// overlaps (release_range), so the range found, which holds the whole span, has seen every write into it
+// nvn_dirty_swap's answer before it touches a page: 0 = a registered range holds the span and no system call is writing into the span now (go ahead); 1 = no registered
+// range holds it; 2 = a system call is writing into it now (try later); -1 = not whole host pages. gfx_vk_core.c asks before it takes a buffer for a lazy pool, so a
+// pool a file is being read into costs no allocation each time it is asked again (pool_back waits on this answer). Asked of the span's own addresses, not of its range:
+// a read elsewhere in the pool (ROMANCE OF THE THREE KINGDOMS 8 REMAKE's 1.5 GB) does not hold back this chunk, and ranges inside ranges need nothing more
 int nvn_dirty_quiet(const void *mem, size_t len) {
     if (!g_pg || (((uintptr_t)mem | len) & (g_pg - 1))) return -1;   // whole host pages only
     pthread_mutex_lock(&g_slot_mu);
-    range_t *r = find_span((uintptr_t)mem, len); int q = !r ? 1 : written_lately(r) ? 2 : 0;
+    int q = !find_span((uintptr_t)mem, len);
     pthread_mutex_unlock(&g_slot_mu);
-    return q;
+    return q ? 1 : host_writing((uintptr_t)mem, (uintptr_t)mem + len) ? 2 : 0;
 }
 // One range's pages p..p+n-1 taken for nvn_dirty_swap: each made BUSY, its state before into was[] (*k: the pages taken so far). -1 = one stayed BUSY past BUSY_WAIT_MS.
 // The pages taken are held while it waits: no other path waits while it holds a BUSY page (the fault and host pre-write paths, nvn_dirty_protect) but
@@ -251,7 +284,7 @@ static int swap_take(range_t *r, uintptr_t p, size_t n, uint8_t *was, size_t *k)
 typedef struct { range_t *r; uintptr_t p; size_t n, j, k; } take_t;
 int nvn_dirty_swap(void *mem, size_t len, int (*fill)(void *at, size_t n, size_t off, void *ctx), void *ctx, size_t *done) {
     if (done) *done = 0;
-    int q = nvn_dirty_quiet(mem, len); if (q) return q;   // (written lately: checked again below with each slice BUSY; this spares the first slice's waits)
+    int q = nvn_dirty_quiet(mem, len); if (q) return q;   // (a system call writing: asked again below of each slice with its pages BUSY; this spares the first slice's waits)
     range_t *r = NULL; uint64_t id = 0;
     size_t sp = (len < SWAP_SLICE ? len : SWAP_SLICE) >> g_shift, wcap = 2 * sp, tcap = 8; int rc = 0;
     uint8_t *ro = malloc(sp), *was = malloc(wcap); take_t *tk = malloc(tcap * sizeof *tk);   // ro: per page of the slice, 1 = a range over it protects it, 2 = left read-only
@@ -271,7 +304,7 @@ int nvn_dirty_swap(void *mem, size_t len, int (*fill)(void *at, size_t n, size_t
             tk[nt] = (take_t){o, (lo - o->base) >> g_shift, m, (lo - a) >> g_shift, 0};
             rc = swap_take(o, tk[nt].p, m, was + nw, &tk[nt].k); nw += m; nt++;
         }
-        if (!rc && written_lately(r)) rc = 2;   // (r holds the slice: a host write into any range over it stamped r's prep too)
+        if (!rc && host_writing(a, e)) rc = 2;   // (the slice's addresses, whichever ranges are over them)
         if (rc) {
             for (size_t t = 0, w = 0; t < nt; w += tk[t++].n) for (size_t j = 0; j < tk[t].k; j++) atomic_store(&tk[t].r->state[tk[t].p + j], was[w + j]);
             pthread_mutex_unlock(&g_slot_mu); break;
@@ -309,7 +342,7 @@ int nvn_dirty_runs(void) {
 
 void nvn_dirty_add_range(const void *mem, size_t size) {
     static int inited;
-    if (!inited) { inited = 1; g_pg = (uintptr_t)getpagesize(); g_shift = __builtin_ctzl(g_pg); mach_timebase_info(&g_tb); dm_fault_hook_register(on_fault); dm_guest_write_prep_register(prep_write); }
+    if (!inited) { inited = 1; g_pg = (uintptr_t)getpagesize(); g_shift = __builtin_ctzl(g_pg); mach_timebase_info(&g_tb); dm_fault_hook_register(on_fault); dm_guest_write_prep_register(prep_write); dm_guest_kwrite_register(kwrite); }
     uint64_t id = atomic_fetch_add(&g_adds_total, 1) + 1;
     pthread_mutex_lock(&g_slot_mu);
     int n = atomic_load(&g_nr);
@@ -341,7 +374,7 @@ void nvn_dirty_add_range(const void *mem, size_t size) {
     } else {
         memset((void *)state, 0, np); memset((void *)gen, 0, np * sizeof *gen); memset((void *)r->span, 0, np * sizeof *r->span);
     }
-    r->base = base; r->end = end; r->mem = (uintptr_t)mem; r->state = state; r->gen = gen; atomic_store(&r->nmp, 0); atomic_store(&r->prep, 0); atomic_store(&r->last, 0);
+    r->base = base; r->end = end; r->mem = (uintptr_t)mem; r->state = state; r->gen = gen; atomic_store(&r->nmp, 0); atomic_store(&r->last, 0);
     r->id = id;
     if (slot == n) atomic_store(&g_nr, n + 1);
     atomic_store_explicit(&r->live, 1, memory_order_release);

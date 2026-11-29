@@ -42,6 +42,8 @@ static int (*fault_hook)(void *, int, void *);
 static void (*write_hook)(void *, size_t);
 static void dm_fault_hook_register(int (*fn)(void *, int, void *)) { fault_hook = fn; }
 static void dm_guest_write_prep_register(void (*fn)(void *, size_t)) { write_hook = fn; }
+static void (*kwrite_hook)(void *, size_t, int);   // a system call's write into guest memory: begin (1), then write_hook, as crash.c dm_guest_kwrite_begin; end (0)
+static void dm_guest_kwrite_register(void (*fn)(void *, size_t, int)) { kwrite_hook = fn; }
 static int fail_ro;   // 1: the next mprotect to read-only fails
 static int checked_mprotect(void *a, size_t n, int prot) { if (fail_ro && prot == PROT_READ) { fail_ro = 0; errno = ENOMEM; return -1; } return mprotect(a, n, prot); }
 #define mprotect checked_mprotect
@@ -135,15 +137,15 @@ static void nest_run(int fail, int *rc) {   // a lazy pool with two pools inside
 static uint32_t nest_word(int f, size_t p) { uint32_t v; assert(pread(f, &v, 4, (off_t)(p * pg + 12)) == 4); return v; }   // word 3 of page p in a file
 // A pool retired while its swap runs (hle_nvn.c: nvn_dirty_remove_range, then mtl_pool_del, which waits for pool_back): fill_retire arms retire_stage in the first slice,
 // which retires the range on another thread as the swap takes its second slice and gives it 100 ms; the same thread then registers a new pool elsewhere (fresh), which
-// takes the freed slot with prep 0, so a swap that went on found no "written lately" to stop it and worked from fresh's base and state array. The second slice's fill
-// starts a host write into its pages (prep_write, then read() from /dev/zero, as a file read into the pool) and gives it 50 ms
+// takes the freed slot, so a swap that went on would work from fresh's base and state array. The second slice's fill starts a host write into its pages (begun as
+// h_fs_ReadFile does: kwrite_hook, prep_write, then read() from /dev/zero, then its end) and gives it 50 ms
 static atomic_int retired, read_done; static pthread_t retirer, rdr; static int rdr_on, read_err; static ssize_t read_got; static uint8_t *fresh; enum { FRESH = 4u << 20 };
 static void *retire_thread(void *a) { (void)a; nvn_dirty_remove_range(mem); nvn_dirty_add_range(fresh, FRESH); atomic_store(&retired, 1); return NULL; }
 static void retire_stage(void) {
     retire_at_cas = 0; assert(pthread_create(&retirer, NULL, retire_thread, NULL) == 0);
     for (int i = 0; i < 100 && !atomic_load(&retired); i++) usleep(1000);   // over at once, unless the swap holds g_slot_mu
 }
-static void *reader(void *a) { int z = open("/dev/zero", O_RDONLY); write_hook(a, 16); read_got = read(z, a, 16); read_err = errno; close(z); atomic_store(&read_done, 1); return NULL; }
+static void *reader(void *a) { int z = open("/dev/zero", O_RDONLY); kwrite_hook(a, 16, 1); write_hook(a, 16); read_got = read(z, a, 16); read_err = errno; kwrite_hook(a, 16, 0); close(z); atomic_store(&read_done, 1); return NULL; }
 static int fill_retire(void *at, size_t n, size_t off, void *ctx) {
     if (fills == 0) retire_at_cas = 1;   // the swap's next page-state exchange takes the second slice
     if (fills == 1) { rdr_on = 1; assert(pthread_create(&rdr, NULL, reader, (uint8_t *)at + 64) == 0); for (int i = 0; i < 50 && !atomic_load(&read_done); i++) usleep(1000); }   // (bytes 64-79: not the words check reads)
@@ -222,11 +224,14 @@ int main(void) {
     uint8_t *v2 = mmap(NULL, 16u << 20, PROT_READ, MAP_SHARED, fd2, 0); assert(v2 != MAP_FAILED && memcmp(v2, mem, 16u << 20) == 0); munmap(v2, 16u << 20);
     for (size_t p = 0; p < np; p++) ((volatile uint32_t *)(mem + p * pg))[2] = 7;
     nvn_dirty_remove_range(mem);
-    // a range the host prepared a write into just now (a file read into the pool): nothing swapped, try later (2), not a failure; the pages as they were
+    // a range a system call is writing into now (a file read into the pool): nothing swapped, try later (2), not a failure; the pages as they were. Only spans over
+    // what it writes: a span of the same range away from it goes ahead. Once it has returned, so does the whole range
     mem = mmap(NULL, 8u << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); assert(mem != MAP_FAILED);
-    nvn_dirty_add_range(mem, 8u << 20); write_hook(mem + 3 * pg, 2 * pg); fills = 0;
-    assert(nvn_dirty_quiet(mem, 8u << 20) == 2 && nvn_dirty_quiet(mem + pg, pg) == 2);   // asked before any buffer is taken (gfx_vk_core.c pool_zero_copy)
+    nvn_dirty_add_range(mem, 8u << 20); kwrite_hook(mem + 3 * pg, 2 * pg, 1); write_hook(mem + 3 * pg, 2 * pg); fills = 0;
+    assert(nvn_dirty_quiet(mem, 8u << 20) == 2 && nvn_dirty_quiet(mem + 4 * pg, pg) == 2 && nvn_dirty_quiet(mem + pg, pg) == 0);   // asked before any buffer is taken (gfx_vk_core.c pool_zero_copy)
     assert(nvn_dirty_swap(mem, 8u << 20, fill, NULL, &swapped) == 2 && fills == 0 && swapped == 0);
+    kwrite_hook(mem + 3 * pg, 2 * pg, 0);
+    assert(nvn_dirty_quiet(mem, 8u << 20) == 0);
     ((volatile uint32_t *)mem)[0] = 1;
     nvn_dirty_remove_range(mem);
     // mprotect to read-only failing: nothing swapped in that slice, the pages writable again
@@ -285,9 +290,11 @@ int main(void) {
     ((volatile uint32_t *)(mem + (ns + 16) * pg))[2] = 9; ((volatile uint32_t *)(mem + 8 * pg))[2] = 9;
     want(nvn_dirty_since(mem + (ns + 16) * pg, 16 * pg, s) == 1, "a write into T3 (protected in the inner range) after the swap was not seen: its page was writable");
     want(nvn_dirty_since(mem + 8 * pg, 16 * pg, s) == 1, "a write into T2 (protected in the outer range) after the swap was not seen");
-    // nvn_dirty_quiet over nested ranges: a host write into the inner pool makes both spans "written lately" (prep_write stamps every range it overlaps)
-    write_hook(mem + (ns + 40) * pg, 16);
+    // nvn_dirty_quiet over nested ranges: a system call writing into the inner pool holds back both spans (asked by address, whichever range holds it), until it returns
+    kwrite_hook(mem + (ns + 40) * pg, 16, 1); write_hook(mem + (ns + 40) * pg, 16);
     want(nvn_dirty_quiet(mem, 24u << 20) == 2 && nvn_dirty_quiet(mem + (ns - 32) * pg, 128 * pg) == 2, "quiet: a host write into the inner range not seen through the outer");
+    kwrite_hook(mem + (ns + 40) * pg, 16, 0);
+    want(nvn_dirty_quiet(mem, 24u << 20) == 0 && nvn_dirty_quiet(mem + (ns - 32) * pg, 128 * pg) == 0, "quiet: a host write that has returned still holds back a span");
     nvn_dirty_remove_range(mem); nvn_dirty_remove_range(mem + (ns - 32) * pg);
     return 0;
 }

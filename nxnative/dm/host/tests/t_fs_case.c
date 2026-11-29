@@ -16,6 +16,10 @@ static int fake_setxattr(const char *p, const char *name, const void *v, size_t 
 struct dm_flags g_flag; uint64_t g_t0_ns;
 uint64_t now_ns(void) { return 0; }
 void dm_guest_write_prepare(void *a, size_t n) { (void)a; (void)n; }
+// ReadFile's system-call write (dm.h): each end must come with the span its begin had (h_fs_ReadFile cuts sz), on its error returns too
+static int kw_open, kw_bad; static void *kw_buf; static size_t kw_len;
+void dm_guest_kwrite_begin(void *a, size_t n) { kw_bad += kw_open++ != 0; kw_buf = a; kw_len = n; }
+void dm_guest_kwrite_end(void *a, size_t n) { kw_bad += !kw_open-- || a != kw_buf || n != kw_len; }
 static int checks, fails;
 #define CHECK(c, text) do { checks++; int ok = !!(c); fails += !ok; printf("%s %s\n", ok ? "✓" : "✗", text); } while (0)
 static int content(const char *path, const char *want) {
@@ -104,6 +108,9 @@ int main(void) {
     CHECK(h_fs_CreateFile("save:/PLAIN", -1) == RES_FAIL && entry_count() == before, "a failed size set on an alias file leaves no physical name without metadata");
     CHECK(h_fs_CreateFile("save:/Ä", 0) == RES_OK && h_fs_CreateFile("save:/ä", 0) == RES_OK, "non-ASCII case variants coexist too");
     CHECK(write_text("save:/Ä", "upper") && write_text("save:/ä", "lower") && content("save:/Ä", "upper") && content("save:/ä", "lower"), "non-ASCII names have separate content");
+    { uint64_t wh = 0; char b[8]; size_t n = 0; Result rr = h_fs_OpenFile(&wh, "save:/plain", MODE_WRITE), rd = rr ? RES_OK : h_fs_ReadFile(&n, wh, 0, b, sizeof b); if (!rr) h_fs_CloseFile(wh);
+      CHECK(!rr && rd != RES_OK, "ReadFile from a file opened only for writing fails (pread's error return)"); }
+    CHECK(!kw_open && !kw_bad, "every ReadFile ended its system-call write with the span it began, the failed one too");
     pthread_t t[2]; void *r0, *r1;
     pthread_create(&t[0], NULL, create_race, "save:/Race"); pthread_create(&t[1], NULL, create_race, "save:/race");
     pthread_join(t[0], &r0); pthread_join(t[1], &r1);

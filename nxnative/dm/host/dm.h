@@ -152,6 +152,11 @@ void dm_guest_write_prep_register(void (*fn)(void *addr, size_t len));
 void dm_res_report_register(void (*fn)(uint32_t tick, const char *why));   // Resource count callback (registered by the graphics layer): called every 250 ticks, when the loading screen has been dismissed, and on exit when the record is full
 void (*dm_res_report_cb(void))(uint32_t tick, const char *why);   // Get the registered resource count callback (null if not registered)
 void dm_guest_write_prepare(void *addr, size_t len);
+// A system call writing into guest memory (hle_fs.c ReadFile's pread): begin tells the hooks of its span, then prepares it (dm_guest_write_prepare); end, with the same
+// addr and len, once the system call has returned. The page swaps of the dirty-page tracking (nvn_dirty.c) leave a span alone while a system call writes into it
+void dm_guest_kwrite_register(void (*fn)(void *addr, size_t len, int begin));
+void dm_guest_kwrite_begin(void *addr, size_t len);
+void dm_guest_kwrite_end(void *addr, size_t len);
 // Graphics lifecycle (hle_nvn.c): on=1 suspends (afterwards submit / present block, and in-flight GPU work is drained before returning), on=0 resumes; called by the iOS front end when entering and leaving the background
 void dm_gfx_suspend(int on);
 void dm_movie_hold(int on);   // hle_movie.c: the game is held (background, pause menu); the time held is no movie decoder's idle time (md_tail)
