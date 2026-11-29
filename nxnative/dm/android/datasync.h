@@ -544,7 +544,7 @@ static int ds_wb_mode(const ds_ctx *c) {
 #else
         const char *drop = "left in the page cache (no posix_fadvise on this system)";
 #endif
-        if (m == DS_WB_RANGE) DS_LOG(c, "data: the files written go to the card every %g MB as they come (sync_file_range): each step's write-out started, the one before waited for and %s", mb, drop);
+        if (m == DS_WB_RANGE) DS_LOG(c, "data: the files written go to the card every %g MB as they come (sync_file_range; fdatasync for a folder behind FUSE, logged when met): each step's write-out started, the one before waited for and %s", mb, drop);
         else DS_LOG(c, "data: the files written go to the card every %g MB (" DS_FSYNC_NAME ": no sync_file_range here), then %s", mb, drop);
     }
     return __atomic_load_n(&ds_wb_g, __ATOMIC_ACQUIRE);
