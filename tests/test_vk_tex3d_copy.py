@@ -104,6 +104,9 @@ static VkResult vkCreateImageView(VkDevice d, const VkImageViewCreateInfo *ci, c
 static VkImageView dummy_last; static int ndummy, dummy_dim, dummy_storage;
 static VkImageView vk_dummy_view(int dim, int arr, int ms, int storage, int kind) { (void)arr; (void)ms; (void)kind; ndummy++; dummy_dim = dim; dummy_storage = storage; return dummy_last = (VkImageView)(uintptr_t)(50 + dim + 10 * storage); }
 VkImageView vk_tex_view_as(const tex_t *t, const view_t *vw, int dim, int arrayed, int as_attachment, vkimg_t **img_out, VkFormat vfmt);
+// a colour texture of one value under a depth comparison (tex_desc_for's substitute): not this harness's subject, tests/test_vk_small_tex.py
+static int vk_tex_one_value(const tex_t *t, const vkimg_t *im, float *out) { (void)t; (void)im; (void)out; return 0; }
+static VkImageView vk_depth_value_view(int dim, int arrayed, float v) { (void)dim; (void)arrayed; (void)v; return VK_NULL_HANDLE; }
 '''
 
 MAIN = r'''

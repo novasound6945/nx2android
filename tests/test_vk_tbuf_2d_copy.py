@@ -74,6 +74,11 @@ static VkCommandBuffer vk_upload_cmd(void) { assert(sub_open); return UPLOAD_CB;
 static void vk_img_barrier_all(VkCommandBuffer cb) { note('B', cb, 0); }
 static VkDeviceSize fill_off, fill_size; static uint32_t fill_data;
 static void vkCmdFillBuffer(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, VkDeviceSize n, uint32_t d) { note('F', cb, (uint64_t)(uintptr_t)b); fill_off = o; fill_size = n; fill_data = d; }
+// block-compressed rows decoded on the CPU (vk_tbuf_view_2d's bc branch): not this harness's subject (tests/test_vk_small_tex.py), a block-compressed texture is refused as it was before
+static int vk_tex_bc_row_check(const nvn_texdesc *d, VkFormat *vkf, unsigned *bpt, const char **why) { (void)d; (void)vkf; (void)bpt; (void)why; return 0; }   // (refuses with no reason of its own: the "not an uncompressed colour format" line of old)
+static int vk_tex_bc_row0(const nvn_texdesc *d, const void *mem, uint64_t size, uint8_t *row, size_t cap, uint32_t *texels, VkFormat *vkf, unsigned *bpt, const char **why) { (void)d; (void)mem; (void)size; (void)row; (void)cap; (void)texels; (void)vkf; (void)bpt; (void)why; assert(!"no BC texture in this harness"); return 0; }
+static void *vk_scratch(VkDeviceSize n, VkDeviceSize al, VkBuffer *b, VkDeviceSize *o) { (void)n; (void)al; (void)b; (void)o; assert(!"no BC texture in this harness"); return 0; }
+static void vkCmdCopyBuffer(VkCommandBuffer cb, VkBuffer s, VkBuffer d, uint32_t n, const VkBufferCopy *r) { (void)cb; (void)s; (void)d; (void)n; (void)r; assert(!"no BC texture in this harness"); }
 static VkBufferImageCopy copy_r; static uint32_t copy_n; static VkImage copy_src; static VkBuffer copy_dst;
 static void vkCmdCopyImageToBuffer(VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkBuffer d, uint32_t n, const VkBufferImageCopy *r) {
     assert(sl == VK_IMAGE_LAYOUT_GENERAL && n == 1); note('C', cb, (uint64_t)(uintptr_t)d); copy_src = s; copy_dst = d; copy_n = n; copy_r = *r; }
@@ -181,7 +186,7 @@ int main(void) {
     nred = 0; int c = nbuf;
     vkimg_t *big = image(0x2E, 4097, 1, VK_IMAGE_VIEW_TYPE_2D); use(big, NVN_TEXTURE_TARGET_2D);
     assert(!bind(RK_TBUF, 6, 0) && big->tb2d_no == 1 && nbuf == c && nred == 1);
-    assert(strstr(last_log(), "[RED] [vk] shader ae839f0c53f1f54c reads texture slot 6 as a texel buffer (the answer table says buffer) but a texture of target 1 is bound there: it reads zeros (no row copy of it: its row is over 64 KB)"));
+    assert(strstr(last_log(), "[RED] [vk] shader ae839f0c53f1f54c reads texture slot 6 as a texel buffer (the answer table says buffer) but a texture of target 1 (nvn format 0x2e, 4097x1) is bound there: it reads zeros (no row copy of it: its row is over 64 KB)"));
     nl = nlog; assert(!bind(RK_TBUF, 6, 0) && nlog == nl && nred == 1);   // (refused once; the line once a shader and slot)
     vkimg_t *bc = image(0x41, 64, 64, VK_IMAGE_VIEW_TYPE_2D); use(bc, NVN_TEXTURE_TARGET_2D); assert(!bind(RK_TBUF, 7, 0) && nred == 2 && strstr(last_log(), "its format is not an uncompressed colour format"));
     vkimg_t *x8 = image(0x6D, 8, 8, VK_IMAGE_VIEW_TYPE_2D); use(x8, NVN_TEXTURE_TARGET_2D); assert(!bind(RK_TBUF, 8, 0) && nred == 3 && strstr(last_log(), "its channels are swizzled"));

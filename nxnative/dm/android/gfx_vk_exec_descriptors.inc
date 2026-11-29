@@ -158,15 +158,17 @@ static VkImageViewType bind_vtype(const dmsv_bind *b) {
 // vk_tex_view_as keeps the texture's own type where it cannot make the declared one (a 1D texture for a 2D binding, a 2D one for a 3D binding), and a texture array
 // read through the driver's handle table (RK_TEX_C2A) takes the stage's other texture slots as its other elements: Luigi's Mansion 3's 32-shadow-map array (a Dref
 // gather, 2D array) held its cube map, a 3D light grid (a uint 2D array view of a 3D image) and colour textures there (shaders 314bd84c4accdf14, ef07efd818bd1ad5)
+static const char VM_NODEPTH[] = "no depth aspect for a depth comparison";   // (compared by address: tex_desc_for's one-value substitute)
 static const char *view_misfit(const dmsv_bind *b, int dref) {
     VkImageViewType want = bind_vtype(b);
     if (want != VK_IMAGE_VIEW_TYPE_MAX_ENUM && vk_view_type != want) return "view type";
     if (vk_view_of3d) return "a 2D view of a 3D image";
     if (((b->flags & 2) != 0) != (vk_view_samples > 1)) return "sample count";
-    if (dref && !(vk_view_aspect & VK_IMAGE_ASPECT_DEPTH_BIT)) return "no depth aspect for a depth comparison";
+    if (dref && !(vk_view_aspect & VK_IMAGE_ASPECT_DEPTH_BIT)) return VM_NODEPTH;
     return NULL;
 }
 uint64_t g_desc_misfit;   // descriptors given a typed dummy because the texture's view did not fit the shader's declaration (view_misfit)
+uint64_t g_desc_one_value;   // of the depth comparisons over a colour view: ones that read a depth image of the colour texture's one value instead of the dummy (no [RED])
 static int g_tdf_real;    // tex_desc_for: the descriptor it wrote is the texture's own view (1), or a dummy (0)
 // dref: a depth comparison reads the binding (vk_shader dref_bind): its view must be a depth view, and a dummy there is a depth one (VK_DUMMY_DEPTH)
 static int tex_desc_for(int st, const dmsv_bind *b, uint64_t h, VkDescriptorImageInfo *ii, int storage, int dref) {   // the view's view_num
@@ -228,9 +230,17 @@ static int tex_desc_for(int st, const dmsv_bind *b, uint64_t h, VkDescriptorImag
         if (g_tracing || logfs) VKLOG("  %stexture binding %d handle %#llx id %d: %ux%u nvn format %#x target %d serial %llu pool %p+%#llx size %#llx (mem %p, flags %#x, pool flags %#x, packaged layout %d) → image %p (%ux%u fmt %d layers %u levels %u, gpu-written %d) view %p", logfs ? "logfs " : "", b->binding, (unsigned long long)h, tid, t->d.width, t->d.height, t->d.format, t->d.target,
                              (unsigned long long)t->serial, (const void *)t->pool, (unsigned long long)t->off, (unsigned long long)t->L.size, (const void *)t->mem, (unsigned)t->d.flags, t->pool ? (unsigned)t->pool->flags : 0u, (int)t->has_layout, (void *)im, im ? im->w : 0, im ? im->h : 0, im ? im->fmt : 0, im ? im->layers : 0, im ? im->levels : 0, im ? (int)im->gpu_w : -1, (void *)ii->imageView);
         if (im) im->last_use = mtl_last_fence() + 1;
-        int real = 0;
+        int real = 0; float one = 0;
         if (ii->imageView) { const char *why = view_misfit(b, dref);
             if (!why) { num = view_num(t, v); real = 1; }
+            else if (why == VM_NODEPTH && !storage && vk_tex_one_value(t, im, &one) && (ii->imageView = vk_depth_value_view(b->dim == 0xff ? 1 : b->dim, b->flags & 1, one))) {
+                // A depth comparison (OpImage*Dref) over a colour texture whose texels all have one first component: the Switch's sampler compares against that component as the depth,
+                // which Vulkan cannot do on a colour view. Romance of the Three Kingdoms 8 Remake binds its white default textures (8x8, a 1x1 cube array, 1x1) to shadow-map slots:
+                // a white default is depth 1.0 (lit), where the depth dummy (zeros) shadowed everything. The view fits the declaration, so no [RED]; it is not the texture's own (real 0)
+                g_desc_one_value++; static int n1;
+                if (n1++ < 16) VKLOG("shader %016llx binding %d: a depth comparison reads texture id %d (nvn format %#x target %d %ux%ux%u), a colour texture of one value (first component %.4f): it reads a depth image of that value, as the Switch's sampler compares against the first component",
+                                     S.sh[st] ? (unsigned long long)S.sh[st]->key : 0ull, (int)b->binding, tid, t->d.format, t->d.target, t->d.width, t->d.height, t->d.depth, one);
+            }
             else {   // a dummy of the declared type: float (a storage image: its declared class), depth where a comparison reads it
                 g_desc_misfit++; static int nm;
                 if (nm++ < 32) VKLOG("[RED] shader %016llx binding %d: texture id %d (nvn format %#x target %d %ux%ux%u, %u samples) gives a view (type %d, aspect %#x%s) that does not fit the declared image (dimension %d, arrayed %d, multisample %d%s): %s%s%s%s; a typed dummy instead (%llu so far)",
@@ -564,7 +574,10 @@ static VkBufferView tbuf_desc_for(int st, const dmsv_bind *b, uint64_t h, int *n
     if (t && !buf && b->kind != RK_IMG_TBUF && g_tbuf2d_copy) {
         uint64_t made = g_tb2d_made, binds = g_tb2d_binds;
         bv = vk_tbuf_view_2d(t, v, !img_fmt_cls(b->fmt), num, &why);
-        if (g_tb2d_made != made && bv) { static int n; if (n++ < 16)
+        if (g_tb2d_made != made && bv && vk_tb2d_bc_vkfmt) { static int nb; if (nb++ < 16)   // a block-compressed texture: its row decoded on the CPU (RotK8 Remake's d07ed992f95ff00f: BC7 textures under slot 3)
+            VKLOG("shader %016llx binding %d (slot %d) reads texture id %d (nvn format %#x target %d %ux%u, block-compressed) as a texel buffer: it reads its row 0 of level 0 decoded on the CPU (%u texels, then zeros; vk format %d)",
+                  S.sh[st] ? (unsigned long long)S.sh[st]->key : 0ull, (int)b->binding, (int)b->reg, tid, t->d.format, t->d.target, t->d.width, t->d.height, vk_tb2d_bc_texels, vk_tb2d_bc_vkfmt); }
+        else if (g_tb2d_made != made && bv) { static int n; if (n++ < 16)
             VKLOG("shader %016llx binding %d (slot %d) reads texture id %d (nvn format %#x target %d %ux%u) as a texel buffer: it reads a copy of its row 0 of level 0 (%u texels, then zeros; a %s view; %llu copies made)",
                   S.sh[st] ? (unsigned long long)S.sh[st]->key : 0ull, (int)b->binding, (int)b->reg, tid, t->d.format, t->d.target, t->d.width, t->d.height, t->d.width,
                   *num == 1 ? "uint" : *num == 2 ? "int" : "float", (unsigned long long)g_tb2d_made); }
@@ -577,8 +590,8 @@ static VkBufferView tbuf_desc_for(int st, const dmsv_bind *b, uint64_t h, int *n
         static uint64_t seen[64]; static int ns; uint64_t key = S.sh[st] ? S.sh[st]->key : 0, id = key ^ (uint64_t)(uint16_t)b->reg << 48; int dup = 0;
         for (int j = 0; j < ns; j++) dup |= seen[j] == id;
         if (!dup && ns < 64) { seen[ns++] = id;
-            LOG("[RED] [vk] shader %016llx reads texture slot %d as a texel buffer (the answer table says buffer) but a texture of target %d is bound there: it reads zeros%s%s%s",
-                (unsigned long long)key, (int)b->reg, (int)t->d.target, why ? " (no row copy of it: " : "", why ? why : "", why ? ")" : ""); }
+            LOG("[RED] [vk] shader %016llx reads texture slot %d as a texel buffer (the answer table says buffer) but a texture of target %d (nvn format %#x, %ux%u) is bound there: it reads zeros%s%s%s",
+                (unsigned long long)key, (int)b->reg, (int)t->d.target, t->d.format, t->d.width, t->d.height, why ? " (no row copy of it: " : "", why ? why : "", why ? ")" : ""); }
     }
     return bv;
 }

@@ -190,6 +190,8 @@ extern uint64_t g_as3d_made, g_as3d_copies, g_as3d_binds, g_as3d_bytes;   // suc
 // VK_NULL_HANDLE where there is none, and *why says why
 VkBufferView vk_tbuf_view_2d(const tex_t *t, const view_t *v, int as_float, int *cls, const char **why);
 extern uint64_t g_tb2d_made, g_tb2d_copies, g_tb2d_binds;   // such copies made, copies into them recorded, and views of them handed out (gfx_vk_exec.c tbuf_desc_for's lines)
+extern uint64_t g_tb2d_bc_rows;   // of the copies: rows of block-compressed textures decoded on the CPU and uploaded
+extern __thread uint32_t vk_tb2d_bc_texels; extern __thread int vk_tb2d_bc_vkfmt;   // the last vk_tbuf_view_2d's block-compressed row: its texels and the view's VkFormat (0: it was not one)
 VkFormat vk_int_fmt(uint32_t bytes, int sint);   // the uint (or sint) format of a texel size (1, 2, 4, 8, 16 bytes) that can be stored into; VK_FORMAT_UNDEFINED when none (gfx_vk_tex.c)
 void vk_watch(const vkimg_t *im, const char *what);   // DM_VK_WATCH (gfx_vk_exec.c)
 vkimg_t *vk_tex_by_id(int tid, const view_t **view_out, const tex_t **tex_out);   // registered texture ID → image (NULL if none)
@@ -199,6 +201,10 @@ extern __thread VkImageViewType vk_view_type; extern __thread VkImageAspectFlags
 extern __thread const char *vk_view_no3d;   // vk_tex_view_3d: why a 2D texture it was given has no 3D copy (over the size cap, multisampled, ...), NULL otherwise
 enum { VK_DUMMY_FLOAT, VK_DUMMY_UINT, VK_DUMMY_SINT, VK_DUMMY_DEPTH };   // vk_dummy_view kind: the texels the binding declares (a depth comparison: a depth format)
 VkImageView vk_dummy_view(int dim, int arrayed, int ms, int storage, int kind);
+// A depth comparison over a colour texture of one value (gfx_vk_tex.c; tex_desc_for): vk_tex_one_value says whether the texture is one (its first component, in [0, 1]) and
+// vk_depth_value_view gives a depth view of that value in the shapes of the depth dummy (VK_NULL_HANDLE for another dimension, or past 16 views)
+int vk_tex_one_value(const tex_t *t, const vkimg_t *im, float *out);
+VkImageView vk_depth_value_view(int dim, int arrayed, float v);
 VkSampler vk_dummy_sampler(void);
 VkBufferView vk_dummy_tbuf(int storage);
 void vk_end_pass_land(void);   // vk_end_pass, then the deferred uniform updates land (before copies, dispatches, the submission's end)
