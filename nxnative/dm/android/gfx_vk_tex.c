@@ -1401,6 +1401,11 @@ static int bc_standin_ok(const vkimg_t *im, const vkfmt_t *cf, const vkfmt_t *vf
 // frame in. A source the GPU writes is copied again once a present while it is read, so a copy moves at most 2 x 12 MB a present (0.7 GB/s at 30 presents, under 2% of an
 // Adreno 740's bandwidth) and holds as much memory again; the 8x8 neutral texture above: 256 bytes, the grading pass's layer: 3.5 MB (was 4 MB a texture: that layer fit, but
 // not the same target at 1080p). Each copy belongs to its texture's image (no count of them to run out: they go with it)
+// A texture larger than the device's 3D images (maxImageDimension3D, or its format's maxExtent as a 3D image) gives the copy its levels from the first one a 3D image holds
+// (as3d_base; only those, down the chain), so a read samples the same texture at a lower resolution (as a sampler whose LOD starts there would), not zeros: Romance of the Three
+// Kingdoms 8 Remake leaves BC3 textures of 64x4096 and 4096x2048 under d07ed992f95ff00f's sampler3D binding 1, and an Adreno 740 under Turnip makes 3D images up to 2048 (and none
+// of BC formats: their copy is decoded on the CPU, as above, from that level): 30 [RED] lines and a dummy each draw before (build 1.0.1-19). The 12 MB cap is the chosen levels'
+// (as3d_bytes); a texture the device's 3D images hold whole keeps the cap on its own memory, as before. Not measured on the hardware which level the Switch reads there either
 enum { AS3D_MAX = 12 << 20 };
 uint64_t g_as3d_made, g_as3d_copies, g_as3d_binds, g_as3d_bytes;   // (gfx_vk.h)
 // whether an image holds blocks (a compressed format the device samples as such; one decoded on the CPU at its upload holds texels): a copy of its row one texel high, through
@@ -1408,7 +1413,22 @@ uint64_t g_as3d_made, g_as3d_copies, g_as3d_binds, g_as3d_bytes;   // (gfx_vk.h)
 static int img_blocks(const vkimg_t *im) { const vkfmt_t *f = vk_fmt(im->nvn_format); return f && f->compressed && !f->dec; }
 __thread const char *vk_view_no3d;
 static const char *const as3d_why[] = {NULL, "its layer is over the 12 MB cap", "the device has no 3D image of its format and size", "its image could not be made",
-                                       "its depth format has no colour format that reads it", "the D24 depth-to-float compute pipeline could not be made"};   // (im->as3d_no: refused once)
+                                       "its depth format has no colour format that reads it", "the D24 depth-to-float compute pipeline could not be made",
+                                       "its levels from the first one the device's 3D images hold are over the 12 MB cap",
+                                       "larger than the device's 3D images at each of its levels (no lower level to copy)"};   // (im->as3d_no: refused once)
+// the largest 3D image of a format: its maxExtent (vkGetPhysicalDeviceImageFormatProperties) within the device's maxImageDimension3D (0: none given)
+static VkExtent3D as3d_max(VkExtent3D e) { uint32_t m = V.props.limits.maxImageDimension3D; if (m) { if (e.width > m) e.width = m; if (e.height > m) e.height = m; } return e; }
+// the first of levels levels of a w x h texture whose size a 3D image of at most max holds (levels where none does)
+static uint32_t as3d_level(uint32_t w, uint32_t h, uint32_t levels, VkExtent3D max) {
+    uint32_t b = 0;
+    while (b < levels && b < 32 && ((w >> b ? w >> b : 1) > max.width || (h >> b ? h >> b : 1) > max.height)) b++;
+    return b < 32 ? b : levels;
+}
+// a copy's memory from level b of a w x h texture down (texels in blocks of bw x bh of bpb bytes), its chain a third more, as the cap reckons it
+static uint64_t as3d_bytes(uint32_t w, uint32_t h, uint32_t b, unsigned bw, unsigned bh, unsigned bpb) {
+    uint64_t lw = w >> b ? w >> b : 1, lh = h >> b ? h >> b : 1;
+    return (lw + bw - 1) / bw * ((lh + bh - 1) / bh) * bpb * 4 / 3;
+}
 // the nvn format of a format bc_target decodes into (a decoded copy's own: tex_view then views it in that format, not the texture's block-compressed one)
 static int nvn_of_decoded(VkFormat vk) {
     switch (vk) { case VK_FORMAT_R8_UNORM: return 0x01; case VK_FORMAT_R8_SNORM: return 0x02; case VK_FORMAT_R8G8_UNORM: return 0x0D; case VK_FORMAT_R8G8_SNORM: return 0x0E;
@@ -1417,33 +1437,43 @@ static int nvn_of_decoded(VkFormat vk) {
 // The copy of im, empty (the device's limits from vkGetPhysicalDeviceImageFormatProperties); NULL and *no the reason (as3d_why) where there is none. Its sampling views take the
 // formats im's do (tex_view): its format list where it has one (DM_VK_UBWC), MUTABLE_FORMAT where it had it. A depth image's copy is a colour image of its depth in one format
 // (vk_depth_float_fmt), with no list, and its nvn format the colour one's (R16 0x06, R32F 0x0A); a block-compressed one the device has no 3D image of, in its decoded format
-// (bc_target, nvn_of_decoded). Sampled and copied only: no storage or attachment usage. A 1D image's copy is w x 1 x 1 (its h is 1)
+// (bc_target, nvn_of_decoded). Sampled and copied only: no storage or attachment usage. A 1D image's copy is w x 1 x 1 (its h is 1). Where the device's 3D images do not hold
+// im's level 0, the copy holds its levels from the first one they hold (as3d_base, as3d_level; a decoded copy's in the decoded format's limits), and the cap is theirs (as3d_bytes)
 static vkimg_t *as3d_new(const vkimg_t *im, int *no) {
     VkImageUsageFlags u = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     VkImageCreateFlags fl = im->cflags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT; VkImageFormatProperties fp;
     VkFormat fmt = im->fmt, fmt2 = im->fmt2; int fixed = im->fixed_fmt, nvn = im->nvn_format;
+    const vkfmt_t *bf = vk_fmt(im->nvn_format);
+    unsigned bw = 1, bh = 1, bpb = bf ? (bf->dec ? bf->dbpp : bf->bpb) : 4;   // (the copy's texels, in blocks where it keeps them: as3d_bytes)
+    if (bf && bf->compressed && !bf->dec) { bw = bf->bw ? bf->bw : 1; bh = bf->bh ? bf->bh : 1; }
     if (im->aspect != VK_IMAGE_ASPECT_COLOR_BIT) {
         unsigned bytes; int conv;
         if (!vk_depth_float_fmt(im->fmt, &fmt, &bytes, &conv)) { *no = 4; return NULL; }
         if (conv && !dzf_init()) { *no = 5; return NULL; }
-        fmt2 = VK_FORMAT_UNDEFINED; fixed = 0; fl = 0; nvn = fmt == VK_FORMAT_R16_UNORM ? 0x06 : 0x0A;
+        fmt2 = VK_FORMAT_UNDEFINED; fixed = 0; fl = 0; nvn = fmt == VK_FORMAT_R16_UNORM ? 0x06 : 0x0A; bw = bh = 1; bpb = bytes;
     }
-    int ok = !vkGetPhysicalDeviceImageFormatProperties(V.pd, fmt, VK_IMAGE_TYPE_3D, VK_IMAGE_TILING_OPTIMAL, u, fl, &fp) && fp.maxExtent.width >= im->w && fp.maxExtent.height >= im->h &&
-             fp.maxMipLevels >= im->levels;
-    const vkfmt_t *bf = vk_fmt(im->nvn_format);
+    int q = !vkGetPhysicalDeviceImageFormatProperties(V.pd, fmt, VK_IMAGE_TYPE_3D, VK_IMAGE_TILING_OPTIMAL, u, fl, &fp), dec = 0;
+    uint32_t base = q ? as3d_level(im->w, im->h, im->levels, as3d_max(fp.maxExtent)) : 0;
+    int ok = q && base < im->levels && fp.maxMipLevels >= im->levels - base;
     if (!ok && im->aspect == VK_IMAGE_ASPECT_COLOR_BIT && bf && bf->compressed && !bf->dec && bf->vk >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && bf->vk <= VK_FORMAT_BC7_SRGB_BLOCK) {
         vkfmt_t df = *bf; bc_target(&df);   // (blocks the device has no 3D image of: their texels, decoded on the CPU)
-        if ((uint64_t)im->w * im->h * df.dbpp * 4 / 3 > AS3D_MAX) { *no = 1; return NULL; }
-        fmt = df.vk; fmt2 = VK_FORMAT_UNDEFINED; fixed = 0; fl = 0; nvn = nvn_of_decoded(df.vk);
-        ok = !vkGetPhysicalDeviceImageFormatProperties(V.pd, fmt, VK_IMAGE_TYPE_3D, VK_IMAGE_TILING_OPTIMAL, u, fl, &fp) && fp.maxExtent.width >= im->w && fp.maxExtent.height >= im->h &&
-             fp.maxMipLevels >= im->levels;
+        fmt = df.vk; fmt2 = VK_FORMAT_UNDEFINED; fixed = 0; fl = 0; nvn = nvn_of_decoded(df.vk); bw = bh = 1; bpb = df.dbpp; dec = 1;
+        q = !vkGetPhysicalDeviceImageFormatProperties(V.pd, fmt, VK_IMAGE_TYPE_3D, VK_IMAGE_TILING_OPTIMAL, u, fl, &fp);
+        base = q ? as3d_level(im->w, im->h, im->levels, as3d_max(fp.maxExtent)) : 0;
+        if (as3d_bytes(im->w, im->h, base, 1, 1, df.dbpp) > AS3D_MAX) { *no = base ? 6 : 1; return NULL; }   // (its own bytes: a decoded copy is larger than its blocks)
+        ok = q && base < im->levels && fp.maxMipLevels >= im->levels - base;
     }
-    if (!ok) { *no = 2; return NULL; }
+    if (!ok) { *no = q && base >= im->levels ? 7 : 2; return NULL; }
+    if (base && as3d_bytes(im->w, im->h, base, bw, bh, bpb) > AS3D_MAX) { *no = 6; return NULL; }   // (level 0 a 3D image holds: as3d_get's cap on its image's memory)
+    uint32_t w = im->w >> base ? im->w >> base : 1, h = im->h >> base ? im->h >> base : 1, levels = im->levels - base;
+    if (base) { static int nb; if (nb++ < 16) VKLOG("texture %ux%u (%u levels, nvn format %#x) read as a 3D image: its 3D copy holds its levels from %u (%ux%u, %u levels%s), the first the device's 3D images of %s hold (up to %ux%u)",
+                                                      im->w, im->h, im->levels, im->nvn_format, base, w, h, levels, dec ? ", decoded on the CPU" : "", dec ? "the decoded format" : "its format",
+                                                      as3d_max(fp.maxExtent).width, as3d_max(fp.maxExtent).height); }
     vkimg_t *sh = calloc(1, sizeof *sh); if (!sh) { *no = 3; return NULL; }
-    sh->w = im->w; sh->h = im->h; sh->d = 1; sh->layers = 1; sh->levels = im->levels; sh->samples = 1; sh->target = NVN_TEXTURE_TARGET_3D; sh->nvn_format = nvn;
+    sh->w = w; sh->h = h; sh->d = 1; sh->layers = 1; sh->levels = levels; sh->as3d_base = base; sh->samples = 1; sh->target = NVN_TEXTURE_TARGET_3D; sh->nvn_format = nvn;
     sh->fmt = fmt; sh->vtype = VK_IMAGE_VIEW_TYPE_3D; sh->aspect = VK_IMAGE_ASPECT_COLOR_BIT; sh->fixed_fmt = fixed; sh->fmt2 = fmt2; sh->usage = u; sh->cflags = fl;
     VkFormat fls[2] = {fmt, fmt2}; VkImageFormatListCreateInfo fli = {VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, NULL, fmt2 ? 2u : 1u, fls};
-    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, fixed ? &fli : NULL, fl, VK_IMAGE_TYPE_3D, fmt, {im->w, im->h, 1}, im->levels, 1, VK_SAMPLE_COUNT_1_BIT,
+    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, fixed ? &fli : NULL, fl, VK_IMAGE_TYPE_3D, fmt, {w, h, 1}, levels, 1, VK_SAMPLE_COUNT_1_BIT,
                             VK_IMAGE_TILING_OPTIMAL, u, VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED};
     if (vkCreateImage(V.dev, &ci, NULL, &sh->img)) { free(sh); *no = 3; return NULL; }
     VkMemoryRequirements req; vkGetImageMemoryRequirements(V.dev, sh->img, &req); VkDeviceSize moff; sh->vk_bytes = req.size;
@@ -1460,10 +1490,10 @@ static int as3d_bc_fill(VkCommandBuffer cb, vkimg_t *sh, const vkimg_t *im, uint
     const vkfmt_t *bf = vk_fmt(im->nvn_format);
     if (!bf || !bf->bpb || !t || !t->mem || sparse_tex(t) || (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_SPARSE)) || im->gpu_w) return 0;
     vkfmt_t df = *bf; bc_target(&df);
-    for (uint32_t l = 0; l < sh->levels && l < 16; l++) {
-        uint32_t w = im->w >> l ? im->w >> l : 1, h = im->h >> l ? im->h >> l : 1; size_t pitch = (size_t)((w + 3) / 4) * bf->bpb, slab = pitch * ((h + 3) / 4);
+    for (uint32_t l = 0; l < sh->levels && l < 16; l++) {   // (the copy's level l: im's level as3d_base + l)
+        uint32_t sl = sh->as3d_base + l, w = im->w >> sl ? im->w >> sl : 1, h = im->h >> sl ? im->h >> sl : 1; size_t pitch = (size_t)((w + 3) / 4) * bf->bpb, slab = pitch * ((h + 3) / 4);
         uint8_t *blocks = malloc(slab); if (!blocks) return 0;
-        if (nvn_deswizzle(&t->d, l, ly, t->mem, blocks, pitch)) { free(blocks); return 0; }
+        if (nvn_deswizzle(&t->d, sl, ly, t->mem, blocks, pitch)) { free(blocks); return 0; }
         VkBuffer sb; VkDeviceSize so; uint8_t *dst = vk_scratch((VkDeviceSize)w * h * df.dbpp, 16, &sb, &so);
         bc_decode(&df, blocks, pitch, w, h, 1, dst); free(blocks);
         VkBufferImageCopy r = {so, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1}, {0, 0, 0}, {w, h, 1}};
@@ -1474,8 +1504,10 @@ static int as3d_bc_fill(VkCommandBuffer cb, vkimg_t *sh, const vkimg_t *im, uint
 // im's levels of layer ly into its copy sh, in the upload command buffer (above). While im has no content yet (never prepared) the copy keeps its own (zeros), and is copied at the next read.
 // A depth image's levels go through the scratch buffer as floats (stage_image), then into the copy's colour levels from it; a 1D image's through it as they are (texels: as3d_get
 // refuses a 1D image of blocks); a decoded copy's are
-// decoded from the texture t's storage (as3d_bc_fill). 1: recorded (or nothing to copy yet); 0: nothing could be (no scratch buffer, its levels over DZF_MAX, no storage to decode)
+// decoded from the texture t's storage (as3d_bc_fill). The copy's level l is im's level as3d_base + l. 1: recorded (or nothing to copy yet); 0: nothing could be (no scratch buffer,
+// its levels over DZF_MAX, no storage to decode)
 static int as3d_copy(vkimg_t *sh, const vkimg_t *im, uint32_t ly, const tex_t *t) {
+    uint32_t b = sh->as3d_base;
     VkCommandBuffer cb = vk_upload_cmd();
     vk_img_barrier_all(cb);   // after im's upload or clear in this buffer, and after the earlier submissions' reads of sh (and of the scratch buffer)
     if (sh->layout != VK_IMAGE_LAYOUT_GENERAL) vk_tex_prepare(cb, sh);
@@ -1486,18 +1518,18 @@ static int as3d_copy(vkimg_t *sh, const vkimg_t *im, uint32_t ly, const tex_t *t
         VkImageAspectFlags as = im->aspect == VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
         if (as == VK_IMAGE_ASPECT_DEPTH_BIT) { if (!vk_depth_float_fmt(im->fmt, &cf, &bytes, &conv)) return 0; }
         else { const vkfmt_t *imf = vk_fmt(im->nvn_format); if (!imf || img_blocks(im)) return 0; bytes = imf->dec ? imf->dbpp : imf->bpb; }   // (a texel's bytes)
-        for (uint32_t l = 0; l < im->levels && n < 32; l++) { uint32_t w = im->w >> l ? im->w >> l : 1, h = one_d ? 1 : im->h >> l ? im->h >> l : 1;
-            r[n++] = (VkBufferImageCopy){off, 0, 0, {as, l, ly, 1}, {0, 0, 0}, {w, h, 1}}; off += ((VkDeviceSize)w * h * bytes + 15) & ~(VkDeviceSize)15; }
-        VkBuffer b = stage_image(cb, im, r, n, off, conv);
-        if (!b) return 0;
-        for (uint32_t i = 0; i < n; i++) { r[i].imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; r[i].imageSubresource.baseArrayLayer = 0; }
-        vkCmdCopyBufferToImage(cb, b, sh->img, VK_IMAGE_LAYOUT_GENERAL, n, r);
+        for (uint32_t l = 0; l < sh->levels && n < 32; l++) { uint32_t sl = b + l, w = im->w >> sl ? im->w >> sl : 1, h = one_d ? 1 : im->h >> sl ? im->h >> sl : 1;
+            r[n++] = (VkBufferImageCopy){off, 0, 0, {as, sl, ly, 1}, {0, 0, 0}, {w, h, 1}}; off += ((VkDeviceSize)w * h * bytes + 15) & ~(VkDeviceSize)15; }
+        VkBuffer sb = stage_image(cb, im, r, n, off, conv);
+        if (!sb) return 0;
+        for (uint32_t i = 0; i < n; i++) { r[i].imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; r[i].imageSubresource.mipLevel = i; r[i].imageSubresource.baseArrayLayer = 0; }
+        vkCmdCopyBufferToImage(cb, sb, sh->img, VK_IMAGE_LAYOUT_GENERAL, n, r);
     } else if (sh->fmt != im->fmt) {   // (a decoded copy of blocks)
         if (!as3d_bc_fill(cb, sh, im, ly, t)) return 0;
     } else {
         VkImageCopy r[32]; uint32_t n = 0;   // (one region a level: one 2D layer into the 3D slice, extent depth 1 = the layer count)
-        for (uint32_t l = 0; l < im->levels && n < 32; l++)
-            r[n++] = (VkImageCopy){{VK_IMAGE_ASPECT_COLOR_BIT, l, ly, 1}, {0, 0, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1}, {0, 0, 0}, {im->w >> l ? im->w >> l : 1, im->h >> l ? im->h >> l : 1, 1}};
+        for (uint32_t l = 0; l < sh->levels && n < 32; l++) { uint32_t sl = b + l;
+            r[n++] = (VkImageCopy){{VK_IMAGE_ASPECT_COLOR_BIT, sl, ly, 1}, {0, 0, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1}, {0, 0, 0}, {im->w >> sl ? im->w >> sl : 1, im->h >> sl ? im->h >> sl : 1, 1}}; }
         vkCmdCopyImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, sh->img, VK_IMAGE_LAYOUT_GENERAL, n, r);
     }
     sh->as3d_cgen = im->cgen + 1; sh->as3d_frame = g_tex_frame + 1; sh->as3d_up = g_up_gen; sh->as3d_layer = ly; g_as3d_copies++; g_as3d_bytes += sh->vk_bytes;
@@ -1514,7 +1546,9 @@ static vkimg_t *as3d_get(vkimg_t *im, const tex_t *t, uint32_t ly, int sten) {
                      !(im->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ? "its image cannot be copied from" : !vk_sub_open() ? "no submission is open" : NULL;
     if (no) { vk_view_no3d = no; return NULL; }
     vkimg_t *sh = im->as3d;
-    if (!sh && !im->as3d_no) { if (im->vk_bytes / (im->layers ? im->layers : 1) > AS3D_MAX) im->as3d_no = 1; else if ((sh = as3d_new(im, &im->as3d_no))) { im->as3d = sh; cp_add(im, sh->vk_bytes); g_as3d_made++; } }   // (refused once: no try at every read)
+    if (!sh && !im->as3d_no) {   // (refused once: no try at every read; over the cap on its own memory before any query, where the device's 3D images could hold its level 0)
+        uint32_t m = V.props.limits.maxImageDimension3D; int whole = !m || (im->w <= m && im->h <= m);
+        if (whole && im->vk_bytes / (im->layers ? im->layers : 1) > AS3D_MAX) im->as3d_no = 1; else if ((sh = as3d_new(im, &im->as3d_no))) { im->as3d = sh; cp_add(im, sh->vk_bytes); g_as3d_made++; } }
     if (!sh) { vk_view_no3d = as3d_why[im->as3d_no]; return NULL; }
     if (sh->as3d_layer != ly && sh->as3d_cgen && ((void)vk_upload_cmd(), sh->as3d_up == g_up_gen))   // (begun, so g_up_gen is this buffer's)
         VKRED_ONCE(178, "an array of %ux%u (%u layers, nvn format %#x) is read as a 3D image through views of layers %u and %u in one upload command buffer: its one 3D copy holds the last for both",
@@ -1695,6 +1729,7 @@ static VkImageView tex_view(const tex_t *t, const view_t *vw, int dim, int array
         }
         if (cp) {
             im = cp; copied = 1; if (img_out) *img_out = cp;
+            if (cp->as3d_base) { uint32_t b = cp->as3d_base, e = lv0 + nlv; lv0 = lv0 > b ? lv0 - b : 0; nlv = e > b + lv0 ? e - b - lv0 : 1; }   // (a 3D copy from a lower level: the view's levels in its own)
             if (lv0 >= im->levels) lv0 = im->levels - 1; if (lv0 + nlv > im->levels) nlv = im->levels - lv0;   // (a copy holds as many levels as its chain does)
             if (ly0 >= im->layers) ly0 = im->layers - 1; if (ly0 + nly > im->layers) nly = im->layers - ly0;
         } else if (want != VK_IMAGE_VIEW_TYPE_CUBE && want != VK_IMAGE_VIEW_TYPE_CUBE_ARRAY && want1d != (type == VK_IMAGE_VIEW_TYPE_1D || type == VK_IMAGE_VIEW_TYPE_1D_ARRAY)) want = type;

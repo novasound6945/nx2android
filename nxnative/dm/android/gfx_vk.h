@@ -167,7 +167,7 @@ struct vkimg {
     uint64_t cgen;                    // its content's generation: one more at each fill recorded on the CPU's side (an upload, a linear copy, a movie frame, the first-use clear; gfx_vk_tex.c)
     vkimg_t *as3d;                    // a 1D, 2D or cube image (or an array of them) a shader declares a 3D image over: its copy, one layer of it as a 3D image of depth 1 (gfx_vk_tex.c "3D reads of 2D textures"; a depth image's in a colour format of its depth), freed with it
     uint64_t as3d_cgen, as3d_frame, as3d_up;   // such a copy: its image's cgen + 1, the present + 1 and the upload command buffer (g_up_gen) at its last copy into it (0: never copied)
-    uint32_t as3d_layer;              // and the layer of its image it holds
+    uint32_t as3d_layer, as3d_base;   // and the layer of its image it holds, and the first of its image's levels (a texture larger than the device's 3D images: from the first level one holds, as3d_new; 0 all)
     int as3d_no;                      // why the image has no such copy (gfx_vk_tex.c as3d_why), 0 none refused
     vkimg_t *shp[5];                  // an image a sampled binding of another kind reads where Vulkan has no view of it (a 2D one over a 3D or 1D image, a 1D one over a 2D, 3D or cube one, a cube one over a
                                       // square 2D one): its copy in each shape it is read in, by shape (gfx_vk_tex.c "reads in another shape": SHP_*, [0] none; kept, none replaced), freed with it
