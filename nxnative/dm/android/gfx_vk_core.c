@@ -189,6 +189,29 @@ static void driver_row(void) {
 }
 
 #include "fork_vk_bake.inc"   // this fork's: the driver's shader cache on disk and the bake's files
+// The GPUs whose Turnip (the APK's, DM_VK_DRIVER) is started with TU_DEBUG=sysmem: Mesa's switch to render without the tiled GMEM path. On the Retroid Pocket Duo's Adreno 722 the
+// PurpleVK build breaks tiled rendering: screen-aligned blocks of Unicorn Overlord's 2D backgrounds came out black or showed another block's content (46 of 201 recorded frames;
+// with sysmem 0 of 296, at the same 60 fps). The Adreno 740 of the Retroid Pocket 6 is fine. The model is read from /sys/class/kgsl/kgsl-3d0/gpu_model (Adreno722 there).
+// DM_VK_TU_SYSMEM_GPUS=<model>[,<model>...] (exact, case-sensitive) replaces the default Adreno722; empty turns it off. Turnip reads TU_DEBUG once per process, at instance
+// creation, so this runs before adrenotools loads the library. A TU_DEBUG that is set already is left as it is
+static void tu_gpu_rules(void) {
+    char model[64]; int fd = open("/sys/class/kgsl/kgsl-3d0/gpu_model", O_RDONLY | O_CLOEXEC); ssize_t n = fd < 0 ? -1 : read(fd, model, sizeof model - 1);
+    if (fd >= 0) close(fd);
+    if (n < 0) { VKLOG("turnip GPU rules: /sys/class/kgsl/kgsl-3d0/gpu_model not readable (errno %d): none applied", errno); return; }
+    while (n > 0 && (model[n - 1] == '\n' || model[n - 1] == '\r' || model[n - 1] == ' ' || model[n - 1] == '\t')) n--;
+    model[n] = 0;
+    const char *list = getenv("DM_VK_TU_SYSMEM_GPUS"); if (!list) list = "Adreno722";
+    int hit = 0; size_t ml = strlen(model);
+    for (const char *e = list; *e && !hit;) {
+        const char *c = strchr(e, ','); size_t el = c ? (size_t)(c - e) : strlen(e);
+        hit = el == ml && !memcmp(e, model, el); e += el + (c ? 1 : 0);
+    }
+    if (!hit) return;
+    const char *tu = getenv("TU_DEBUG");
+    if (tu && *tu) { VKLOG("turnip on %s: TU_DEBUG is set already (%s): left as it is", model, tu); return; }
+    setenv("TU_DEBUG", "sysmem", 1);
+    VKLOG("turnip on %s: TU_DEBUG=sysmem (DM_VK_TU_SYSMEM_GPUS): tiled GMEM rendering left screen-aligned blocks of Unicorn Overlord's 2D backgrounds black on the Retroid Pocket Duo's Adreno 722 (46 of 201 frames; sysmem 0 of 296); DM_VK_TU_SYSMEM_GPUS= (empty) turns it off", model);
+}
 void vk_init(void) {
     static int done; if (done) return; done = 1;
     vk_mesa_cache_env();
@@ -207,6 +230,7 @@ void vk_init(void) {
         void *at = slot < 0 ? NULL : dlopen("libadrenotools.so", RTLD_NOW | RTLD_LOCAL);
         void *(*open_vk)(int, int, const char *, const char *, const char *, const char *, const char *, void **) =
             at ? (void *(*)(int, int, const char *, const char *, const char *, const char *, const char *, void **))dlsym(at, "adrenotools_open_libvulkan") : NULL;
+        if (slot == 0 && open_vk && *dir) tu_gpu_rules();   // the APK's own driver only: not a drivers/ test driver, not the system's
         if (slot < 0) {}
         else if (!open_vk || !*dir) VKLOG("[RED] DM_VK_DRIVER %s: no libadrenotools in the APK (%s); the system's driver instead", drv, at ? "no adrenotools_open_libvulkan" : dlerror());
         else if (!(lib = open_vk(RTLD_NOW | RTLD_LOCAL, 1 /* ADRENOTOOLS_DRIVER_CUSTOM */, NULL, dir, slot ? sdir : dirs, drv, NULL, NULL)))
