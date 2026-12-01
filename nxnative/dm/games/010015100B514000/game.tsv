@@ -42,3 +42,8 @@ app_pool	0xCD500000
 shader_groups	/Shader/SecredUber=SecredUber .sharcb=agl /Effect/=effect /Layout/=layout /Shader/=SecredUber
 # description of the shader source in the map table header
 shader_note	Super Mario Bros. Wonder shaders
+
+# ---- Graphics ----
+# gsys draws under render conditions (as Tears of the Kingdom and Mario vs. Donkey Kong): run unconditionally, the course-entry iris was a black disc and its "Here we go!" emblem a plain blue one;
+# with the conditions judged, the map shrinks into the iris and the character stands in the emblem (Retroid Pocket Duo, 60 fps on the map as before, no occlusion reports recorded)
+render_cond	on
