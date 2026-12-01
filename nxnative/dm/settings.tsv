@@ -258,6 +258,7 @@ DM_STEADY_REALTIME	bool	0	profile	?	hle_time.c	1 = the steady clock follows real
 DM_SVC	str		debug	?	main.c	
 DM_SVC_SPIN	bool		debug	live	hle_thread.c	the SVC layer's lock G and guest waits sleep at once, as before (default: taking G spins a few microseconds before sleeping, and a guest thread that waits on a lock, condition variable, address or synchronization object spins on its wake flag first, `DM_SVC_SPIN_US`, before it parks; a thread whose 
 DM_SVC_SPIN_US	bool		debug	live	hle_thread.c	how long a guest wait spins before it parks (30)
+DM_SWKBD_SETTLE_MS	int		profile	start	hle_swkbd.c	the game runs this long (ms) after the software keyboard closes before it gets the result, as the applet's close takes on hardware (Romancing SaGa 2: Revenge of the Seven's name confirmation: 1000)
 DM_SYMCHECK	str		debug	?	loader.c	
 DM_SYSDATA	str		porter	?	hle_fs.c hle_sdk16.c	the system data folder (firmware titles the porter extracted)
 DM_TEMP	str		app	start	hle_fs.c front_android.c main.m	the host's temp folder (the app's internal temp/); default $DM_ROOT/run/platform/temp
@@ -378,8 +379,8 @@ DM_VK_PASSDUMP_STATS_STEP	int		debug	?	gfx_vk_exec.c	every n-th texel of every n
 DM_VK_PASSDUMP_STENCIL	bool		debug	live	gfx_vk_exec.c	this fork's: a pass with a depth-stencil target also dumps its stencil (raw values as grey; the log counts the texels of each value)
 DM_VK_PASSDUMP_TARGET	bool		debug	?	gfx_vk_exec.c	=n: colour target n where the pass has one
 DM_VK_PASS_SPIKE	float		debug	start	gfx_vk_core.c	a frame whose timed passes and dispatches, or whose submissions, take longer logs `GPU spike:` with its six costliest items and the time outside them. The timestamps themselves add time: Tears of the Kingdom's 18 ms frames summed to 26 ms of passes, so set it well above the normal sum
-DM_VK_PASS_SPLIT	int	0	profile	?	gfx_vk_exec.c	split a pass into command buffers every N draws; 0 = never. Digimon Story: Time Stranger sets 128 (with DM_VK_PASS_SPLIT_DEPTH=1)
-DM_VK_PASS_SPLIT_DEPTH	hex		profile	?	gfx_vk_exec.c	with DM_VK_PASS_SPLIT: also split a pass that has a depth attachment (it writes back a depth texel before the second part, for Adreno's LRZ); 0 or unset = such passes are not split. Digimon Story: Time Stranger sets 1: its main 3D pass has depth
+DM_VK_PASS_SPLIT	int	0	profile	live	gfx_vk_exec.c	split a pass into command buffers every N draws; 0 = never. Digimon Story: Time Stranger sets 128 (with DM_VK_PASS_SPLIT_DEPTH=1)
+DM_VK_PASS_SPLIT_DEPTH	bool	0	profile	live	gfx_vk_exec.c	with DM_VK_PASS_SPLIT: also split a pass that has a depth attachment (it writes back a depth texel before the second part, for Adreno's LRZ); 0 or unset = such passes are not split. Digimon Story: Time Stranger sets 1: its main 3D pass has depth
 DM_VK_PASS_TIMES	bool		debug	start	gfx_vk_core.c	GPU timestamps around every pass; the per-frame line lists the costliest passes. Disturbs Adreno's binning: compare runs only
 DM_VK_PCACHE_BG_ONLY	bool		profile	start	gfx_vk_pipeline_cache.inc gfx_vk_present.c	save the Vulkan pipeline cache when the app goes to the background, and while the game plays only every 5 minutes with memory to spare (memory pressure 0): no timer save every 1800 presents or burst saves (each save holds a copy of the whole cache in memory until the write and fsync end; Echoes of Wisdom's 217 MB on an 8 GB device)
 DM_VK_PCACHE_MAX_MB	int		profile	start	gfx_vk_pipeline_cache.inc	MB over which a saved Vulkan pipeline cache is not loaded and a fresh one is started (a cache only grows; Echoes of Wisdom's was 217 MB in memory and on disk); unset or 0 = no cap
