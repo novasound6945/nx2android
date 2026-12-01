@@ -27,5 +27,10 @@ orientation	landscape
 # the title through the first course to the castle cutscene, with warm caches: long frames 35 -> 25 and the game's own steps to interval 2 (30 fps) 49 -> 19. The
 # scene changes' single long frames (the course's start, the cutscene's) are the same either way. Off: a row "DM_GPU_TURBO=0" after the pack's in env.txt
 env	DM_GPU_TURBO=1
+# the replay on its own thread. Retroid Pocket Duo (Adreno 722, the bundled Turnip without GMEM), base game v0, 2026-12-01, caches deleted, a scripted 60 s run of the
+# first course: with the replay on the game's thread (8 ms a frame, beside the pipelines made at first sight, 130-146 in that minute) frames went past 16.7 ms and the
+# game held its own interval 2: 33.8 fps on average (frame time p50 32.7 ms, the worst frame 249 ms). With it 54.6 fps (p50 16.7 ms, p95 33.2 ms, the worst 89 ms);
+# one run each, and the two runs' paths parted at the end. Not run on the Retroid Pocket 6 / Nova with it yet
+env	DM_NVN_ASYNC=1
 readme_image	docs/images/super-mario-bros-wonder.jpg
 readme_tag	v0.1.3
