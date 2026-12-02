@@ -583,9 +583,12 @@ static VkBufferView tbuf_desc_for(int st, const dmsv_bind *b, uint64_t h, int *n
     int tbf = buf && vk_tbuf_float(t) && !img_fmt_cls(b->fmt);   // (a binding that declares an integer format keeps the integer view)
     VkBufferView bv = buf ? vk_tbuf_view_f(t, b->kind == RK_IMG_TBUF, tbf) : VK_NULL_HANDLE;
     if (bv) *num = tbf ? 0 : view_num(t, NULL);
+#if DM_GAME_TBUF_2D_ROW
+    if (!bv && t && t->d.target == 1 && b->kind == RK_TBUF) { VkBufferView vk_tex_row_view(const tex_t *t); if ((bv = vk_tex_row_view(t))) *num = view_num(t, NULL); }   // a 2D texture: its row 0 from guest memory (gfx_vk_tex.c)
+#endif
     // another texture under a sampled texel buffer binding (a storage one's writes would go to the copy): its row 0, as the Switch most likely reads it
     const char *why = NULL;
-    if (t && !buf && b->kind != RK_IMG_TBUF && g_tbuf2d_copy) {
+    if (!bv && t && !buf && b->kind != RK_IMG_TBUF && g_tbuf2d_copy) {
         uint64_t made = g_tb2d_made, binds = g_tb2d_binds;
         bv = vk_tbuf_view_2d(t, v, !img_fmt_cls(b->fmt), num, &why);
         unsigned long long key = S.sh[st] ? (unsigned long long)S.sh[st]->key : 0ull;

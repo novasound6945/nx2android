@@ -7,6 +7,7 @@
 #include "gfx_vk_slot.h"
 #include "vk_occ.h"
 #include "vk_gpl.h"
+#include "gfx_vk_gs_batch.h"
 #include "nvn_hmap.h"
 #include "game_profile.h"
 #include <math.h>

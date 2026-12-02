@@ -151,7 +151,7 @@ static void occ_live(void) {   // each submission (vk_exec_reset; no pass is ope
 
 static void exec_begin(int continuing) {   // internal segments retain the current logical NVN and conditional state
     static int inited; if (!inited) { inited = 1; state_reset(); crash_add_note_hook(build_dump); prewarm_start(); compute_warm_start(); }
-    if (!continuing) { g_rc_npend = 0; g_rc_skip = 0; }
+    if (!continuing) { g_rc_npend = 0; g_rc_skip = 0; g_gs_qn = 0; g_gs_wr.n = 0; gs_fx_reset(&g_gs_fx); g_gs_flushing = 0; g_gs_fx_pass = 0; }
     { void vk_tex_release_drain(void); vk_tex_release_drain(); }   // Finalized textures' CPU-written marks that no queued job needs any more (gfx_vk_tex.c)
     if (!continuing) vk_mem_tick();   // under memory pressure, idle uploaded images and a trim (gfx_vk_core.c), here where no image of this submission is held yet (not a segment continued)
     S.pass_open = 0; S.bound_pipe = VK_NULL_HANDLE; g_cb_draws = 0; g_ord_parts = 0; g_psplit_now = 0; g_set_epoch++; x_read(); occ_live();
